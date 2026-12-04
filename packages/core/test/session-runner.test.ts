@@ -20,7 +20,7 @@ import {
 } from "@opencode/ai/effect"
 import { AnthropicMessages, OpenAIChat, OpenAIResponses } from "@opencode/ai/internal/protocols"
 import { TestLLM, compileRequest } from "@opencode/ai/testing"
-import { RequestExecutor } from "@opencode/ai/internal"
+import { classifyProviderFailure, RequestExecutor } from "@opencode/ai/internal"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
 import { Database } from "@opencode/core/database/database"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
@@ -2010,7 +2010,7 @@ describe("SessionRunnerLLM", () => {
       "presencePenalty",
       "seed",
       "stop",
-      "providerOptions",
+      "native",
       "http",
       "toolChoice",
       "cache",
@@ -2649,7 +2649,7 @@ describe("SessionRunnerLLM", () => {
       sessionID,
       model: { ...model, variant: Model.VariantID.make("low") },
     })
-    s.currentModel = LanguageModel.update(s.currentModel, { options: { providerOptions: { effort: "low" } } })
+    s.currentModel = LanguageModel.update(s.currentModel, { options: { native: { effort: "low" } } })
     yield* s.llm.push(TestLLM.text("Later answer", "text-effort-low"))
     yield* s.runPrompt("Second")
 
@@ -3226,7 +3226,7 @@ describe("SessionRunnerLLM", () => {
           "presencePenalty",
           "seed",
           "stop",
-          "providerOptions",
+          "native",
           "toolChoice",
           "cache",
           "affinity",
@@ -3915,7 +3915,7 @@ describe("SessionRunnerLLM", () => {
       api: OpenAIResponses.api.with({
         baseURL: "https://api.openai.com/v1",
         metadataKey: "openai",
-        options: { providerOptions: { store: false, include: ["reasoning.encrypted_content"] } },
+        options: { native: { store: false, include: ["reasoning.encrypted_content"] } },
       }),
     })
     modelLimits.set("native", { context: 11_000, output: 1_000 })
@@ -3975,7 +3975,7 @@ describe("SessionRunnerLLM", () => {
       api: OpenAIResponses.api.with({
         baseURL: "https://api.openai.com/v1",
         metadataKey: "openai",
-        options: { providerOptions: { store: false, include: ["reasoning.encrypted_content"] } },
+        options: { native: { store: false, include: ["reasoning.encrypted_content"] } },
       }),
     })
     modelLimits.set("native", { context: 11_000, output: 1_000 })
@@ -4063,6 +4063,69 @@ describe("SessionRunnerLLM", () => {
     ])
     yield* replaySessionProjection(sessionID)
     expect(yield* s.context).toMatchObject([{ type: "compaction" }, { type: "assistant", finish: "stop" }])
+  })
+
+  scenario("requires thinking signatures on a route that rejected an empty one", function* (s) {
+    s.currentModel = LanguageModel.make({
+      id: "glm-4.6",
+      provider: "gateway",
+      api: AnthropicMessages.api.with({ baseURL: "https://gateway.test/v1", metadataKey: "gateway" }),
+    })
+    const unsigned = { gateway: { signature: "" } }
+    yield* s.llm.push(
+      TestLLM.stop(
+        StreamEvent.reasoningStart({ id: "reasoning-1", providerMetadata: unsigned }),
+        StreamEvent.reasoningDelta({ id: "reasoning-1", text: "Think" }),
+        StreamEvent.reasoningEnd({ id: "reasoning-1", providerMetadata: unsigned }),
+        StreamEvent.textStart({ id: "text-1" }),
+        StreamEvent.textDelta({ id: "text-1", text: "First answer" }),
+        StreamEvent.textEnd({ id: "text-1" }),
+      ),
+    )
+    yield* s.runPrompt("First")
+    yield* s.llm.push(
+      TestLLM.failAfter(
+        new AIError({
+          reason: classifyProviderFailure({
+            message: "messages.1.content.0: Invalid `signature` in `thinking` block",
+            status: 400,
+          }),
+        }),
+      ),
+      TestLLM.text("Second answer", "text-2"),
+      TestLLM.text("Third answer", "text-3"),
+    )
+    yield* s.runPrompt("Second")
+    yield* s.runPrompt("Third")
+
+    expect(s.requests.map((request) => request.model.compatibility?.requireSignature)).toEqual([
+      undefined,
+      undefined,
+      true,
+      true,
+    ])
+    const sent = (yield* compileRequest(s.requests[1]!)).body
+    const retried = (yield* compileRequest(s.requests[2]!)).body
+    expect(sent).toMatchObject({
+      messages: [
+        { role: "user" },
+        {
+          role: "assistant",
+          content: [
+            { type: "thinking", thinking: "Think", signature: "" },
+            { type: "text", text: "First answer" },
+          ],
+        },
+        { role: "user" },
+      ],
+    })
+    expect(retried).toMatchObject({
+      messages: [
+        { role: "user" },
+        { role: "assistant", content: [{ type: "text", text: "First answer" }] },
+        { role: "user" },
+      ],
+    })
   })
 
   scenario("refreshes preparation after overflow compaction without promoting new input", function* (s) {

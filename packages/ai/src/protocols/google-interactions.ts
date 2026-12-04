@@ -47,7 +47,7 @@ const Options = Schema.Struct({
   safetySettings: lenient(Schema.Array(GeminiGenerateContent.SafetySetting)),
 })
 export type OptionsInput = typeof Options.Encoded
-export type ProviderOptionsInput = OptionsInput
+export type NativeOptionsInput = OptionsInput
 const decodeOptions = ProviderShared.validateWith(Schema.decodeUnknownEffect(Options))
 
 // =============================================================================
@@ -299,7 +299,7 @@ const signature = (metadata: ProviderMetadata | undefined, key: string) => {
 
 const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest) {
   const steps: InputStep[] = []
-  const key = request.model.api.metadataKey ?? request.model.provider
+  const key = Api.record(request.model.api).metadataKey ?? request.model.provider
   const native = supportsSystemUpdates(request)
   // Updates since the last model step go out as one `system_input`, since Google accepts only one per turn.
   const held: SystemMessage[] = []
@@ -463,7 +463,7 @@ const lowerToolResult = Effect.fnUntraced(function* (part: ToolResultPart) {
 })
 
 const fromRequest = Effect.fn("GoogleInteractions.fromRequest")(function* (request: LLMRequest) {
-  const options = yield* decodeOptions(request.providerOptions ?? {})
+  const options = yield* decodeOptions(request.native ?? {})
   const definitions = ProviderShared.flattenTools(request.tools)
   if (definitions.some((tool) => tool.native !== undefined))
     return yield* ProviderShared.invalidRequest("Google Interactions hosted tools are not supported")
@@ -965,7 +965,7 @@ export const protocol = Protocol.make({
     event: Schema.Union([Schema.instanceOf(NextRequest), Schema.toType(Event), WireEvent]),
     initial: (request): ParserState => ({
       route: `${request.model.provider}/${request.model.api.name}`,
-      metadataKey: request.model.api.metadataKey ?? request.model.provider,
+      metadataKey: Api.record(request.model.api).metadataKey ?? request.model.provider,
       lifecycle: Lifecycle.initial(),
       hop: 0,
       hasToolCalls: false,

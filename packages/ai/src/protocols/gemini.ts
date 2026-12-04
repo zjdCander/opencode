@@ -14,7 +14,7 @@ import {
   type LLMRequest,
   type MediaPart,
   type ProviderMetadata,
-  type ProviderOptions,
+  type NativeOptions,
   type TextPart,
   type ToolCallPart,
   type ToolDefinition,
@@ -45,8 +45,8 @@ const omitsFunctionCallIds = (modelID: string) => {
 }
 
 /** Caller-facing provider options; unknown keys are accepted and ignored. */
-export type OptionsInput = ProviderOptions & typeof Options.Encoded
-export type ProviderOptionsInput = OptionsInput
+export type OptionsInput = NativeOptions & typeof Options.Encoded
+export type NativeOptionsInput = OptionsInput
 
 // =============================================================================
 // Request Body Schema
@@ -291,7 +291,7 @@ const lowerToolCall = (part: ToolCallPart, omitIds: boolean, metadataKey: string
 
 const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest) {
   const contents: GeminiContent[] = []
-  const metadataKey = request.model.api.metadataKey ?? request.model.provider
+  const metadataKey = Api.record(request.model.api).metadataKey ?? request.model.provider
   const omitCallIds = omitsFunctionCallIds(request.model.id)
   const legacyToolMedia = routesLegacyToolMedia(request.model.id)
   let pendingMedia: Array<GeminiInlineDataPart | typeof GeminiFileDataPart.Type> | undefined
@@ -420,7 +420,7 @@ const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest) {
 const fromRequest = Effect.fn("Gemini.fromRequest")(function* (request: LLMRequest) {
   const definitions = ProviderShared.flattenTools(request.tools)
   const hasTools = definitions.length > 0
-  const options = yield* decodeOptions(request.providerOptions ?? {})
+  const options = yield* decodeOptions(request.native ?? {})
   const generationConfig = {
     maxOutputTokens: request.maxTokens,
     temperature: request.temperature,
@@ -873,7 +873,7 @@ export const protocol = Protocol.make({
     event: Schema.Union([Schema.instanceOf(NextRequest), GeminiEvent]),
     initial: (request): ParserState => ({
       route: `${request.model.provider}/${request.model.api.name}`,
-      providerMetadataKey: request.model.api.metadataKey ?? request.model.provider,
+      providerMetadataKey: Api.record(request.model.api).metadataKey ?? request.model.provider,
       hasToolCalls: false,
       lifecycle: Lifecycle.initial(),
       nextReasoningId: 0,
@@ -888,6 +888,6 @@ export const protocol = Protocol.make({
 const path = ({ request }: EndpointInput<GeminiBody>) => `/models/${request.model.id}:streamGenerateContent?alt=sse`
 
 /** The Gemini API, which any host binds with its own base URL and auth. */
-export const api = Api.http({ name: "gemini", kind: "language", protocol, path, transport })
+export const api = Api.http({ name: "generate-content", kind: "language", protocol, path, transport })
 
 export * as Gemini from "./gemini.js"
