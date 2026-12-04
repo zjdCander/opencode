@@ -26,6 +26,8 @@ export class WrongKind extends Schema.TaggedError<WrongKind>()("Environment.Wron
 export class Failed extends Schema.TaggedError<Failed>()("Environment.Failed", {
   path: Schema.String,
   cause: Schema.Defect(),
+  /** True when the failure came from a temporary link or transport drop rather than the target path itself. */
+  transient: Schema.optionalKey(Schema.Boolean),
 }) {}
 
 export interface FilesImpl {
@@ -62,6 +64,11 @@ export interface Files extends FilesImpl {
    * Callers fall back to chunked `read` pagination when absent.
    */
   readonly stream?: (path: string, options?: StreamOptions) => Stream.Stream<Uint8Array, NotFound | WrongKind | Failed>
+  /**
+   * Atomically writes `chunks` to `path` through a private sibling temporary file, preserving an existing regular
+   * file's mode when replacing it (currently `makeLocalDriver`).
+   */
+  readonly writeStream?: <E>(path: string, chunks: Stream.Stream<Uint8Array, E>) => Effect.Effect<void, E | Failed>
 }
 
 /**
