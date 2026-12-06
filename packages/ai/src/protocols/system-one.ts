@@ -15,8 +15,6 @@ import { AIError, UnsupportedOperationError, Usage, mergeJsonRecords } from "../
 import { encodeJson } from "../utils/json.js"
 import { JsonObject, ProviderShared } from "./shared.js"
 
-export const DEFAULT_PATH = "/systemone"
-
 export const DEFAULT_BASE_URL = "https://api.typesafe.ai/v1"
 
 /** `state.messages` is Baseten's own placement (parts in a user message inside `state.messages`), set by its provider. */
@@ -117,7 +115,7 @@ const placeMedia = Effect.fnUntraced(function* (request: DecisionRequest, mediaI
       reason: new UnsupportedOperationError({
         operation: "decision.media",
         provider: request.model.provider,
-        route: request.model.route.id,
+        route: request.model.api.name,
         message: `${NAME} takes ${accepted} here; got ${asset.mediaType}`,
       }),
     })
