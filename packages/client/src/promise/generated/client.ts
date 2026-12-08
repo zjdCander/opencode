@@ -95,6 +95,10 @@ import type {
   ExperimentalSessionSkillOutput,
   ExperimentalSessionWaitInput,
   ExperimentalSessionWaitOutput,
+  ExperimentalSessionContextUsageInput,
+  ExperimentalSessionContextUsageOutput,
+  ExperimentalSessionContextRawInput,
+  ExperimentalSessionContextRawOutput,
   ExperimentalSessionInstructionsEntryListInput,
   ExperimentalSessionInstructionsEntryListOutput,
   ExperimentalSessionInstructionsEntryPutInput,
@@ -162,6 +166,10 @@ import type {
   ExperimentalMcpConnectOutput,
   ExperimentalMcpDisconnectInput,
   ExperimentalMcpDisconnectOutput,
+  ExperimentalMcpAppResourceInput,
+  ExperimentalMcpAppResourceOutput,
+  ExperimentalMcpAppCallInput,
+  ExperimentalMcpAppCallOutput,
   ExperimentalMcpClientTokenInput,
   ExperimentalMcpClientTokenOutput,
   CredentialListOutput,
@@ -1183,6 +1191,30 @@ export function make(options: ClientOptions) {
             },
             requestOptions,
           ),
+        contextUsage: (input: ExperimentalSessionContextUsageInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: ExperimentalSessionContextUsageOutput }>(
+            {
+              method: "GET",
+              path: `/api/experimental/session/${encodeURIComponent(input.sessionID)}/context/usage`,
+              query: { topItems: input["topItems"], includeText: input["includeText"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 404, 500],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
+        contextRaw: (input: ExperimentalSessionContextRawInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: ExperimentalSessionContextRawOutput }>(
+            {
+              method: "GET",
+              path: `/api/experimental/session/${encodeURIComponent(input.sessionID)}/context/raw`,
+              query: { includePrompt: input["includePrompt"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 404, 500],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
         instructions: {
           entry: {
             list: (input: ExperimentalSessionInstructionsEntryListInput, requestOptions?: RequestOptions) =>
@@ -1409,6 +1441,34 @@ export function make(options: ClientOptions) {
             },
             requestOptions,
           ),
+        app: {
+          resource: (input: ExperimentalMcpAppResourceInput, requestOptions?: RequestOptions) =>
+            request<ExperimentalMcpAppResourceOutput>(
+              {
+                method: "POST",
+                path: `/api/experimental/mcp/${encodeURIComponent(input.server)}/app/resource`,
+                query: { location: input["location"] },
+                body: { sessionID: input["sessionID"], uri: input["uri"] },
+                successStatus: 200,
+                declaredStatuses: [400, 401, 403, 404],
+                empty: false,
+              },
+              requestOptions,
+            ),
+          call: (input: ExperimentalMcpAppCallInput, requestOptions?: RequestOptions) =>
+            request<ExperimentalMcpAppCallOutput>(
+              {
+                method: "POST",
+                path: `/api/experimental/mcp/${encodeURIComponent(input.server)}/app/call`,
+                query: { location: input["location"] },
+                body: { sessionID: input["sessionID"], name: input["name"], arguments: input["arguments"] },
+                successStatus: 200,
+                declaredStatuses: [400, 401, 403, 404],
+                empty: false,
+              },
+              requestOptions,
+            ),
+        },
         client: {
           token: (input: ExperimentalMcpClientTokenInput, requestOptions?: RequestOptions) =>
             request<ExperimentalMcpClientTokenOutput>(
