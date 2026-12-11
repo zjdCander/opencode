@@ -160,10 +160,12 @@ const builtins = new Map<string, () => Promise<unknown>>([
     "@opencode/ai/providers/openai-compatible/transcriptions",
     () => import("@opencode/ai/providers/openai-compatible/transcriptions"),
   ],
+  // Removed from @opencode/ai; kept here so existing configs, Copilot routes, and catalogs resolve to Responses.
   [
     "@opencode/ai/providers/openai-compatible-responses",
-    () => import("@opencode/ai/providers/openai-compatible-responses"),
+    () => import("@opencode/ai/providers/openai-compatible/responses"),
   ],
+  ["@opencode/ai/providers/opencode", () => import("@opencode/ai/providers/opencode")],
   ["@opencode/ai/providers/opencode/decisions", () => import("@opencode/ai/providers/opencode/decisions")],
   ["@opencode/ai/providers/opencode/transcriptions", () => import("@opencode/ai/providers/opencode/transcriptions")],
   ["@opencode/ai/providers/openrouter", () => import("@opencode/ai/providers/openrouter")],
