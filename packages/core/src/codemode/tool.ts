@@ -176,6 +176,14 @@ export function prepare(
   return { ok: true, script: compiled.value, inputs: blocks.inputs }
 }
 
+function bindings(
+  sessionID: SessionSchema.ID,
+  inputs: Record<string, string> | undefined,
+  extra?: Readonly<Record<string, CodeMode.DataValue>>,
+) {
+  return { ...extra, sessionID, ...(inputs && { inputs }) }
+}
+
 /** The session's Location and file services, which a run with the experimental `path` and `Bun` globals acts through. */
 export type Services = Location.Service | CodeModeBun.Services
 
@@ -233,6 +241,7 @@ const description = (full: boolean, repl: boolean) =>
       ? "Run JavaScript in a confined Code Mode runtime to work with files and data, script tool calls and HTTP requests, and compose results."
       : "Run JavaScript in a confined Code Mode runtime to script tool calls and HTTP requests and compose their results.",
     "Send plain JavaScript exactly as written: no code fence, JSON or other wrapper.",
+    "The `sessionID` global is the calling session's ID.",
     repl
       ? "Persistent REPL: top-level variables, functions and classes persist across calls (redeclarable, no `globalThis` needed); keep reused data in variables instead of re-reading files or re-running commands."
       : "Each call is a fresh program; nothing carries over from earlier calls.",
@@ -244,7 +253,7 @@ const description = (full: boolean, repl: boolean) =>
     "Await every call whose completion matters; pending calls are interrupted when the script ends. Do as much as you can in one script: independent calls together with `Promise.allSettled`, dependent steps in order.",
     ...(full
       ? [
-          "If a script is still running after its timeout (2 minutes by default), it moves to the background and keeps going; `background: true` starts it there. Its result arrives later as a <background-result> message that wakes this session, even after your turn ends. Until then, do other work or end your turn. Don't poll, sleep, or run it again.",
+          "If a script is still running after its timeout (2 minutes by default), it moves to the background and keeps going; `background: true` starts it there. Until it finishes, do other work, or call the top-level `wait` tool when you have nothing else to do to block and get its result. Don't poll, sleep, or run it again.",
           // Only described with full Code Mode, where scripts can call write, edit and shell.
           "Put multi-line text in an input block and read it as `inputs.<name>`; nothing in it needs escaping. Pick a tag absent from the text and close with a line of just that tag, not a comment; for a trailing newline, leave an empty line before it.",
           "// @input: readme <<'END'",
@@ -1031,7 +1040,7 @@ export const create = (options: {
               location,
               subagent: options.mode.subagent,
               code: blocks.code,
-              bindings: blocks.inputs && { inputs: blocks.inputs },
+              bindings: bindings(context.sessionID, blocks.inputs),
               onParseError: (error) => CodeModeInputBlocks.explain(blocks, error),
             }),
           )
@@ -1042,7 +1051,7 @@ export const create = (options: {
         yield* launch(
           runID,
           context,
-          runtime(options.inventory).program(program.script, program.inputs && { inputs: program.inputs }, {
+          runtime(options.inventory).program(program.script, bindings(context.sessionID, program.inputs), {
             extensions: runExtensions(options.mode),
             runId: runID,
           }),
@@ -1300,7 +1309,7 @@ export const check = (
     hooks: runHooks,
     limits: input.limits,
   })
-    .execute(program.script, program.inputs ? { ...input.bindings, inputs: program.inputs } : input.bindings, {
+    .execute(program.script, bindings(context.sessionID, program.inputs, input.bindings), {
       extensions: runExtensions(input.mode),
     })
     .pipe(
