@@ -552,7 +552,8 @@ pub struct PluginGuiInput {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct PluginGuiBundle {
-    pub code: String,
+    pub directory: String,
+    pub manifest: String,
     pub revision: String,
     pub options: IndexMap<String, serde_json::Value>,
 }
@@ -5642,6 +5643,31 @@ pub struct ModelCompatibility {
     pub media_input: Option<ModelMediaInput>,
 }
 
+literal_enum! {
+ModelRealtimeTransportsItem {
+    Webrtc => "webrtc",
+    Websocket => "websocket",
+}
+}
+
+literal_enum! {
+/// `Model.RealtimeAuth`
+ModelRealtimeAuth {
+    Ephemeral => "ephemeral",
+    None => "none",
+    Direct => "direct",
+}
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ModelRealtime {
+    pub protocol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transports: Option<Vec<ModelRealtimeTransportsItem>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<ModelRealtimeAuth>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ModelSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5786,6 +5812,8 @@ pub struct ModelInfo {
     pub compatibility: Option<ModelCompatibility>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realtime: Option<ModelRealtime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<ModelSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -8509,24 +8537,6 @@ pub struct ModelsDevRefreshed {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-pub struct ExperimentalModelsDevKilledData {
-    pub killed: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-pub struct ExperimentalModelsDevKilled {
-    pub id: EventID,
-    #[serde(serialize_with = "crate::ser::number")]
-    pub created: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<IndexMap<String, serde_json::Value>>,
-    pub r#type: tag::ExperimentalModelsDevKilled,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub location: Option<LocationRef>,
-    pub data: ExperimentalModelsDevKilledData,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct CredentialUpdatedData {
     #[serde(rename = "integrationID")]
     pub integration_id: IntegrationID,
@@ -9240,6 +9250,27 @@ pub struct JobTime {
     pub completed: Option<f64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct JobProgress {
+    #[serde(default, serialize_with = "crate::ser::option_number", skip_serializing_if = "Option::is_none")]
+    pub progress: Option<f64>,
+    #[serde(default, serialize_with = "crate::ser::option_number", skip_serializing_if = "Option::is_none")]
+    pub total: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(
+        rename = "etaSeconds",
+        default,
+        serialize_with = "crate::ser::option_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub eta_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previews: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobShell {
     pub kind: tag::Shell,
@@ -9250,6 +9281,8 @@ pub struct JobShell {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub time: JobTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<JobProgress>,
     #[serde(rename = "shellID")]
     pub shell_id: String,
     pub command: String,
@@ -9265,6 +9298,8 @@ pub struct JobSubagent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub time: JobTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<JobProgress>,
     #[serde(rename = "childSessionID")]
     pub child_session_id: SessionID,
     pub agent: String,
@@ -9281,6 +9316,8 @@ pub struct JobImage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub time: JobTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<JobProgress>,
     pub path: String,
     pub model: String,
 }
@@ -9295,6 +9332,8 @@ pub struct JobVideo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub time: JobTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<JobProgress>,
     pub path: String,
 }
 
@@ -9308,6 +9347,8 @@ pub struct JobCodeMode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub time: JobTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<JobProgress>,
 }
 
 /// `Job.Info`, tagged by `kind`.
@@ -9437,6 +9478,18 @@ impl JobInfo {
             Self::Image(value) => value.time.completed,
             Self::Video(value) => value.time.completed,
             Self::Codemode(value) => value.time.completed,
+            Self::Unknown(_) => None,
+        }
+    }
+
+    /// The `progress` field, of the members that have it.
+    pub fn progress(&self) -> Option<&JobProgress> {
+        match self {
+            Self::Shell(value) => value.progress.as_ref(),
+            Self::Subagent(value) => value.progress.as_ref(),
+            Self::Image(value) => value.progress.as_ref(),
+            Self::Video(value) => value.progress.as_ref(),
+            Self::Codemode(value) => value.progress.as_ref(),
             Self::Unknown(_) => None,
         }
     }
@@ -10004,7 +10057,6 @@ pub struct V2EventServerConnected {
 pub enum V2Event {
     LocationShutdown(LocationShutdown),
     ModelsDevRefreshed(ModelsDevRefreshed),
-    ExperimentalModelsDevKilled(ExperimentalModelsDevKilled),
     CredentialUpdated(CredentialUpdated),
     CredentialSwitched(CredentialSwitched),
     IntegrationUpdated(IntegrationUpdated),
@@ -10125,7 +10177,6 @@ impl V2Event {
         match raw.field("type").as_str() {
             Some("location.shutdown") => raw.variant().map(Self::LocationShutdown),
             Some("models-dev.refreshed") => raw.variant().map(Self::ModelsDevRefreshed),
-            Some("experimental.models-dev.killed") => raw.variant().map(Self::ExperimentalModelsDevKilled),
             Some("credential.updated") => raw.variant().map(Self::CredentialUpdated),
             Some("credential.switched") => raw.variant().map(Self::CredentialSwitched),
             Some("integration.updated") => raw.variant().map(Self::IntegrationUpdated),
@@ -10242,7 +10293,6 @@ impl V2Event {
         match self {
             Self::LocationShutdown(value) => value.r#type.as_str(),
             Self::ModelsDevRefreshed(value) => value.r#type.as_str(),
-            Self::ExperimentalModelsDevKilled(value) => value.r#type.as_str(),
             Self::CredentialUpdated(value) => value.r#type.as_str(),
             Self::CredentialSwitched(value) => value.r#type.as_str(),
             Self::IntegrationUpdated(value) => value.r#type.as_str(),
@@ -10357,7 +10407,6 @@ impl V2Event {
         match self {
             Self::LocationShutdown(value) => value.id.as_str(),
             Self::ModelsDevRefreshed(value) => value.id.as_str(),
-            Self::ExperimentalModelsDevKilled(value) => value.id.as_str(),
             Self::CredentialUpdated(value) => value.id.as_str(),
             Self::CredentialSwitched(value) => value.id.as_str(),
             Self::IntegrationUpdated(value) => value.id.as_str(),
@@ -10472,7 +10521,6 @@ impl V2Event {
         match self {
             Self::LocationShutdown(value) => Some(value.created),
             Self::ModelsDevRefreshed(value) => Some(value.created),
-            Self::ExperimentalModelsDevKilled(value) => Some(value.created),
             Self::CredentialUpdated(value) => Some(value.created),
             Self::CredentialSwitched(value) => Some(value.created),
             Self::IntegrationUpdated(value) => Some(value.created),
@@ -10586,7 +10634,6 @@ impl V2Event {
         match self {
             Self::LocationShutdown(value) => value.metadata.as_ref(),
             Self::ModelsDevRefreshed(value) => value.metadata.as_ref(),
-            Self::ExperimentalModelsDevKilled(value) => value.metadata.as_ref(),
             Self::CredentialUpdated(value) => value.metadata.as_ref(),
             Self::CredentialSwitched(value) => value.metadata.as_ref(),
             Self::IntegrationUpdated(value) => value.metadata.as_ref(),
@@ -10749,7 +10796,6 @@ impl V2Event {
             Self::WorktreeResolved(value) => Some(value.durable.aggregate_id.as_str()),
             Self::LocationShutdown(_)
             | Self::ModelsDevRefreshed(_)
-            | Self::ExperimentalModelsDevKilled(_)
             | Self::CredentialUpdated(_)
             | Self::CredentialSwitched(_)
             | Self::IntegrationUpdated(_)
@@ -10864,7 +10910,6 @@ impl V2Event {
             Self::WorktreeResolved(value) => Some(value.durable.seq),
             Self::LocationShutdown(_)
             | Self::ModelsDevRefreshed(_)
-            | Self::ExperimentalModelsDevKilled(_)
             | Self::CredentialUpdated(_)
             | Self::CredentialSwitched(_)
             | Self::IntegrationUpdated(_)
@@ -10979,7 +11024,6 @@ impl V2Event {
             Self::WorktreeResolved(value) => Some(value.durable.version),
             Self::LocationShutdown(_)
             | Self::ModelsDevRefreshed(_)
-            | Self::ExperimentalModelsDevKilled(_)
             | Self::CredentialUpdated(_)
             | Self::CredentialSwitched(_)
             | Self::IntegrationUpdated(_)
@@ -11048,7 +11092,6 @@ impl V2Event {
 pub enum EventKind {
     LocationShutdown,
     ModelsDevRefreshed,
-    ExperimentalModelsDevKilled,
     CredentialUpdated,
     CredentialSwitched,
     IntegrationUpdated,
@@ -11159,14 +11202,13 @@ pub enum EventKind {
 
 impl EventKind {
     /// How many kinds there are, `Unknown` included.
-    pub const COUNT: usize = 109;
+    pub const COUNT: usize = 108;
 
     /// The kind an event whose `type` is `tag` decodes to.
     pub fn from_tag(tag: &str) -> Self {
         match tag {
             "location.shutdown" => Self::LocationShutdown,
             "models-dev.refreshed" => Self::ModelsDevRefreshed,
-            "experimental.models-dev.killed" => Self::ExperimentalModelsDevKilled,
             "credential.updated" => Self::CredentialUpdated,
             "credential.switched" => Self::CredentialSwitched,
             "integration.updated" => Self::IntegrationUpdated,
@@ -11288,7 +11330,6 @@ impl V2Event {
         match self {
             Self::LocationShutdown(_) => EventKind::LocationShutdown,
             Self::ModelsDevRefreshed(_) => EventKind::ModelsDevRefreshed,
-            Self::ExperimentalModelsDevKilled(_) => EventKind::ExperimentalModelsDevKilled,
             Self::CredentialUpdated(_) => EventKind::CredentialUpdated,
             Self::CredentialSwitched(_) => EventKind::CredentialSwitched,
             Self::IntegrationUpdated(_) => EventKind::IntegrationUpdated,
@@ -14379,6 +14420,8 @@ pub struct ConfigEntryDocumentInfoProvidersValueModelsValue {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realtime: Option<ModelRealtime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<ConfigModelSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headers: Option<IndexMap<String, String>>,
@@ -14608,6 +14651,8 @@ pub struct ConfigEntryDocumentInfoExperimental {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_codemode: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codemode_wait: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codemode_repl: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codemode_shell_timeout: Option<bool>,
@@ -14639,10 +14684,6 @@ pub struct ConfigEntryDocumentInfoExperimental {
     pub sidebar_multi_select: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_secrets: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub go_onboarding: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub desktop_go_onboarding_kill: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_generate: Option<ConfigEntryDocumentInfoExperimentalVideoGenerate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -15622,7 +15663,6 @@ pub mod tag {
         Delta = "delta", Detail = "detail", Directory = "directory", Disabled = "disabled", Document = "document",
         Env = "env", EnvSecretUpdated = "env_secret.updated", Error = "error", Event = "event", Every = "every",
         ExperimentalJobUpdated = "experimental.job.updated", ExperimentalMcpEvent = "experimental.mcp.event",
-        ExperimentalModelsDevKilled = "experimental.models-dev.killed",
         ExperimentalPushUpdated = "experimental.push.updated", ExperimentalSpaceDeleted = "experimental.space.deleted",
         ExperimentalSpaceResync = "experimental.space.resync", ExperimentalSpaceUpdated = "experimental.space.updated",
         Expired = "expired", External = "external", Failed = "failed", File = "file",
