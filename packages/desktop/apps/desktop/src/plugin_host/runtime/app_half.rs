@@ -299,6 +299,7 @@ pub fn stop(id: &str) {
         fire_half_signal(&a, None, "ctx.Disposing", Some(Data::String(DisposeReason::Disable.as_str().to_owned())));
         a.script.close_completions();
         services::reap(&a.half, None);
+        a.half.clear_stopped_vm();
         services::notifications::reap_app(id);
         services::store::withdraw_owner(id, Kind::App, None);
         bump_wake_seq();
@@ -375,6 +376,7 @@ fn run_dispose_all(app: Option<&App>) {
         fire_half_signal(&a, app, "ctx.Disposing", Some(Data::String(DisposeReason::Quit.as_str().to_owned())));
         a.script.close_completions();
         services::reap(&a.half, None);
+        a.half.clear_stopped_vm();
         services::store::withdraw_owner(&a.half.id, Kind::App, None);
     }
     opencode_plugin_runtime::process::flush_detached(Duration::from_millis(500));
@@ -767,10 +769,7 @@ pub(super) fn ensure_menubar_halves(app: &mut App) {
         {
             continue;
         }
-        let catalogs = found.origin.own_catalogs();
-        let folder = super::lifecycle::plugin_folder(&found.origin, id);
-        let sources = found.origin.own_scripts(&folder, entry);
-        ensure(app_ref, found.tier, &found.manifest, catalogs, &found.origin, sources, None);
+        super::boot::start_deferred_app_half(app_ref, found, entry);
         started |= runs(id);
     }
     if started {

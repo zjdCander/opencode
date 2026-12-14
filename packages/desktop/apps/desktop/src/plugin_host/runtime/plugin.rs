@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use opencode_plugin_runtime::capabilities::{
     self, CapabilitySet, builtin_only_error, denied_error, is_privileged_tier,
@@ -20,7 +20,11 @@ pub use opencode_plugin_runtime::js::Resource;
 use crate::plugin_host::cx::Dep;
 use crate::plugin_host::{Hot, Life, Origin, Tier, Trust};
 
+static NEXT_HALF_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
 pub struct Half {
+    /// Monotonic process-wide ID unique to this `Half` instance (never reused across replacements).
+    pub instance_id: u64,
     pub id: Rc<str>,
     pub kind: Kind,
     pub tier: crate::plugin_host::Tier,
@@ -161,6 +165,7 @@ impl Half {
         provenance: Option<String>,
     ) -> Rc<Half> {
         Rc::new(Half {
+            instance_id: NEXT_HALF_INSTANCE.fetch_add(1, Ordering::Relaxed),
             id: id.into(),
             kind,
             tier,
@@ -284,6 +289,64 @@ impl Half {
             }
             _ => false,
         }
+    }
+
+    /// Releases all VM-bound GC roots, cached reads, and signal/event tables when this half's VM
+    /// stops, sleeps, or disposes. Preserves dormant/static identity metadata (`id`, `kind`,
+    /// `tier`, `capabilities`, `options`, `provenance`, `token`, `owns_redraw`, `catalogs`,
+    /// monotonic resource counters, and broadcast sequence watermarks) so sleeping plugins wake
+    /// cleanly without retaining dead VM roots.
+    pub fn clear_stopped_vm(&self) {
+        self.adopted_vm.set(None);
+        self.made.borrow_mut().take();
+        *self.contribs.borrow_mut() = Contribs::default();
+        self.signals.borrow_mut().clear();
+        self.signal_mask.set(0);
+        {
+            let mut events = self.events.borrow_mut();
+            events.clear();
+            events.shrink_to_fit();
+        }
+        {
+            let mut fire = self.fire.borrow_mut();
+            fire.clear();
+            fire.shrink_to_fit();
+        }
+        {
+            let mut in_flight = self.in_flight_async.borrow_mut();
+            in_flight.clear();
+            in_flight.shrink_to_fit();
+        }
+        self.hot_save.borrow_mut().take();
+        self.hot_load.borrow_mut().take();
+        {
+            let mut resources = self.resources.borrow_mut();
+            resources.clear();
+            resources.shrink_to_fit();
+        }
+        {
+            let mut reads = self.reads.borrow_mut();
+            reads.clear();
+            reads.shrink_to_fit();
+        }
+        {
+            let mut seen = self.seen.borrow_mut();
+            seen.clear();
+            seen.shrink_to_fit();
+        }
+        self.sessions_read.set(None);
+        {
+            let mut failed = self.failed.borrow_mut();
+            failed.clear();
+            failed.shrink_to_fit();
+        }
+        {
+            let mut empty = self.empty.borrow_mut();
+            empty.clear();
+            empty.shrink_to_fit();
+        }
+        crate::plugin_host::services::timeline::invalidate_reader_cache();
+        crate::plugin_host::bump_signal_epoch();
     }
 }
 

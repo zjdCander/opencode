@@ -357,7 +357,7 @@ fn header_in_with_toggle(
 
 /// Every fit pass reads the same launch phase, even after the draft has left the layout.
 fn launching(s: &App, info: &SessionInfo) -> bool {
-    s.queue.starts.header_launching(&info.id) && session_view::TimelineHost::smooth_timeline(s)
+    !s.narrow() && s.queue.starts.header_launching(&info.id) && session_view::TimelineHost::smooth_timeline(s)
 }
 
 /// Move only the ink. Rune reserves the final width at mount and owns the entire
@@ -492,7 +492,8 @@ fn fit(
         // of candidate. Reconstruct location + title_box from the header's fixed
         // insets, toggle, action margin and actions, not two moving child widths.
         let hdr_key = header_key(scope);
-        let toggle = rune::memo::layout_in_with(&hdr_key, "toggle-space", |r| r[2]).unwrap_or(0.0);
+        // Fit against the destination, not every tick of the live spacer.
+        let toggle = sidebar::collapsed_width(s);
         let inset_end = if s.tab_layout().has_sidebar() { 10.0 } else { 12.0 };
         let saved = match state { HeaderFit::Compact { saved, .. } => saved, _ => 0.0 };
         let reserved = 10.0 + inset_end + toggle + 6.0 + actions + title_w + saved;
