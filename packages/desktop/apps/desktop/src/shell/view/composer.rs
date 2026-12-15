@@ -12,7 +12,7 @@ pub(super) mod touch;
 
 #[cfg(any(not(target_arch = "wasm32"), feature = "web-preview"))]
 pub(super) use dock::composer_dock;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "stories"))]
 pub(crate) use dock::composer_in;
 pub(crate) use dock::COMPOSER_EDITOR_REGION;
 pub(super) use dock::{
@@ -406,6 +406,9 @@ impl ComposerHost for App {
             return Vec::new();
         }
         toolbar::trailing(self, p, scope)
+    }
+    fn composer_before_editor(&self, p: &Pal) -> Option<El> {
+        crate::dictation::preview(self, p)
     }
     fn composer_below_toolbar(&self, p: &Pal) -> Option<El> {
         crate::dictation::status(self, p)
