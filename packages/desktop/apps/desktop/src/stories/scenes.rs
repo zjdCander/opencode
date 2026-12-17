@@ -30,7 +30,7 @@ pub(crate) fn busy_scene(s: &mut App) {
     }
 }
 
-/// Shows the scene in Tabs at the side rather than the Sidebar's list.
+/// Shows the scene in Tabs at the side rather than Desktop's default top tabs.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn side_tabs(s: &mut App) {
     s.settings.new_navigation.mode = crate::settings::new_navigation::NavMode::Tabs;
@@ -105,7 +105,6 @@ const ORDER: &[&str] = &[
     "settings",
     "settings-sidebar-closed",
     "question",
-    "question-custom-multiline",
     "question-composer",
     "question-composer-multiline",
     "question-composer-many",
