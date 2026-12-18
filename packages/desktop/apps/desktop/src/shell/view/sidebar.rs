@@ -13,6 +13,7 @@ pub(crate) mod list_stamp;
 mod peek_chrome;
 pub(crate) mod pinned_area;
 pub(crate) mod pins;
+pub(crate) mod row_motion;
 pub(crate) mod rows;
 pub(crate) mod section_head;
 pub(crate) mod sections;
@@ -109,11 +110,11 @@ pub(crate) fn sidebar(s: &App, p: &Pal) -> El {
     // panel keeps its place: scroll thumbs can run past the sidebar's end inside the aside's clip.
     // Snap springs and live resize to whole device pixels so docked tabs stay on `PaintKeep::shift`.
     let aside_spring = if sw { Spring::NONE } else if switching { GLIDE } else { SIDEBAR_SPRING };
-    let aside = el().key("sidebar").role("navigation").h_full().mr(-GAP_ROOM).motion(aside_spring).motion_snaps();
+    let aside = el().key("sidebar").role("navigation").label_static(t!("rune.a11y.sidebar")).h_full().mr(-GAP_ROOM).motion(aside_spring).motion_snaps();
     let lv = s.kernel.slots.untracked(&SIDEBAR_LIVE);
     if !s.shows_sidebar() {
         lv.dock.cancel();
-        return aside.w(GAP_ROOM).clip_soft(0.0);
+        return aside.w(GAP_ROOM).clip_soft(0.0).a11y_hidden();
     }
     let dragging = matches!(*s.gestures.sidebar_drag, Resize::Dragging(_));
     let (w, open, peek) = (effective_w(s), *s.sidebar_open, s.peek_state());
@@ -201,7 +202,11 @@ pub(crate) fn sidebar(s: &App, p: &Pal) -> El {
             inner.a11y_hidden()
         };
     }
-    let aside = dock::width(s, aside, w, open);
+    let mut aside = dock::width(s, aside, w, open);
+    // Wait for closing dock flights and leaving peeks to settle before hiding the landmark.
+    if away && !peek_shown && !docked_flight(s) {
+        aside = aside.a11y_hidden();
+    }
     if open && dragging {
         lv.inner_w.snap(surface);
         inner = inner.live_width(&lv.inner_w);
@@ -293,7 +298,12 @@ fn sidebar_sessions_stamp(s: &App) -> (u8, u64, u64) {
 /// Tracked/Cx reads, not input hashes: the outer region must see gutter changes too.
 pub(super) fn region_inputs(s: &App, p: &Pal) -> impl std::hash::Hash {
     (
-        (p.theme, p.generation, p.dark),
+        (
+            p.theme,
+            p.generation,
+            p.dark,
+            opencode_ui::style::settled_software(),
+        ),
         chrome(),
         opencode_i18n::locale().id(),
         crate::plugin_host::sidebar_surfaces_version(s, chrome().layout != crate::layout_state::TabLayout::Horizontal),

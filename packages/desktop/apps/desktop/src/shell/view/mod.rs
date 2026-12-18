@@ -285,7 +285,9 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
             let plugin_before = crate::plugin_host::epoch();
             let was_blurred = rune::Tracked::untracked(&s.plugins).window_blurred.replace(!focused);
             let mut changed = false;
-            if !focused {
+            if focused {
+                crate::rune_mcp::on_active(s);
+            } else {
                 #[cfg(not(target_arch = "wasm32"))]
                 crate::dictation::window_left(s, false, tx);
                 changed |= crate::key_sequence::disarm_leader(s, tx) | crate::panels::disarm_close_guard(s);
@@ -531,6 +533,11 @@ fn shell(s: &App, cx: &mut Cx<App>, zoom: f32) -> El {
         .grow(1.0)
         .shrink()
         .min_h(0.0);
+    let panel_body = if let Some(tab_key) = active_main_tab_key(s) {
+        panel_body.role("tabpanel").labelled_by(tab_key)
+    } else {
+        panel_body
+    };
     let panel_body = if panel_soft_clip {
         panel_body.clip_soft(0.0)
     } else {
@@ -580,20 +587,6 @@ fn shell(s: &App, cx: &mut Cx<App>, zoom: f32) -> El {
         // rather than on them, and its menu opens.
         .children(sidebar::peek(s))
         .child(sidebar_region(s, p))
-        // Toggle review comes next, before the page (`screen.tsx`: its `z-30` row ahead of the
-        // chat panel), and paints over the page and the panels after it.
-        // It is drawn at the window's level over the session header's slot, and Desktop's is inside the
-        // header (`message-timeline.tsx:644`), inside the timeline's scroll bar hover target: the
-        // pointer on it shows the timeline's thumb, as the pointer on the header does.
-        .children(crate::panels::view::side_toggle(s, p).map(|toggle| {
-            let toggle = match s.active_session_id() {
-                Some(id) if !crate::panels::view::toggle_in_strip(s) => {
-                    rune_kit::ScrollBar::scroll_bar_hover(toggle, &format!("scroll-{id}"))
-                }
-                _ => toggle,
-            };
-            toggle.paint_order(1).paint_contained(main)
-        }))
         // `paint_contained` establishes its children's pixel grid. The painted frame is
         // itself inside <main> (shell.tsx:304), not the element establishing containment.
         // Keep its ring, shadow and clip on the same grid as the content they surround.
@@ -606,12 +599,33 @@ fn shell(s: &App, cx: &mut Cx<App>, zoom: f32) -> El {
             }
             col().key("main-content").grow(1.0).min_w(0.0).h_full().paint_contained(main).child(panel).child(bottom_spacer)
         })
+        // Toggle review is pinned at the header's trailing edge and painted via `paint_order(1)`;
+        // placing it after `main-content` keeps it out of Tab order ahead of left-side header
+        // controls while leaving layout, stacking, and scroll-bar hover targeting unchanged.
+        .children(crate::panels::view::side_toggle(s, p).map(|toggle| {
+            let toggle = match s.active_session_id() {
+                Some(id) if !crate::panels::view::toggle_in_strip(s) => {
+                    rune_kit::ScrollBar::scroll_bar_hover(toggle, &format!("scroll-{id}"))
+                }
+                _ => toggle,
+            };
+            toggle.paint_order(1).paint_contained(main)
+        }))
         .child(crate::panels::view::side_region(s, p, win_w, bottom_reserve, main, cx));
     let live_main_w = open && sidebar_dragging && measured_w > 0.0;
     if let Some(dock) = dock {
         // Keep pin/motion/paint_contained on a thin wrapper so `bottom-dock`'s `region_with`
         // placeholder stays unmodified for Rune's `same_root_el` flattened-node reuse.
-        let wrap = col().key("bottom-dock-wrap").motion(crate::panels::view::SIDE_SPRING).paint_contained(main).child(dock);
+        let wrap_spring = if sw {
+            Spring::NONE
+        } else {
+            crate::panels::view::SIDE_SPRING
+        };
+        let wrap = col()
+            .key("bottom-dock-wrap")
+            .motion(wrap_spring)
+            .paint_contained(main)
+            .child(dock);
         root = root.child(pin_to_main(s, wrap, live_main_w, measured_w, w, None, 0.0));
     }
     // A plugin's cover over a tab whose server isn't ready (`PluginServerCover`): the whole main
@@ -636,17 +650,17 @@ fn shell(s: &App, cx: &mut Cx<App>, zoom: f32) -> El {
     // `window-main` MUST omit `.w_full()`: in Taffy an explicit `width: 100%` inside a flex row
     // pushes `plugin-window-right` off-screen.
     let mut body = row().key("window-body").w_full().grow(1.0).min_h(0.0);
-    // Desktop keeps its route history in memory (`titlebar.tsx:206-213`, UP-116 #65129), so mouse
-    // Back/Forward side buttons step it on release; wasm32 lets the host browser traverse its own.
+    // Desktop keeps its route history in memory (`titlebar.tsx:206-213`, UP-116 #65129); mouse
+    // Back/Forward side buttons step it on button-down via `on_button` (Rune exposes no release
+    // handler for extra buttons, and `on_button` avoids exposing a no-op `AXPress`/`Invoke`
+    // action). wasm32 lets the host browser traverse its own.
     #[cfg(not(target_arch = "wasm32"))]
     {
-        body = body
-            .pointer_buttons([rune::PointerButton::Back, rune::PointerButton::Forward])
-            .on_background_press(|s: &mut App, tx: &mut Tx| match tx.button() {
-                rune::PointerButton::Back => { s.navigate(false, tx); }
-                rune::PointerButton::Forward => { s.navigate(true, tx); }
-                _ => {}
-            });
+        body = body.on_button(|s: &mut App, button, tx| match button {
+            rune::PointerButton::Back => s.navigate(false, tx),
+            rune::PointerButton::Forward => s.navigate(true, tx),
+            _ => false,
+        });
     }
     body = body
         .children(band_below)
@@ -737,4 +751,38 @@ pub(crate) fn project_or_dir(project: Option<&model::Project>, dir: &str) -> Str
         return opencode_i18n::t!("navigation.section.noProject").to_owned();
     }
     project.map(|p| p.name.clone()).unwrap_or_else(|| opencode_kit::path::basename(dir).to_owned())
+}
+
+/// Key of the currently active visible main tab for `panel-body`'s `aria-labelledby`, or `None`
+/// when Settings covers the page, the window is narrow, or the active sidebar tablist is absent.
+fn active_main_tab_key(s: &App) -> Option<String> {
+    if s.settings_open() || s.narrow() {
+        return None;
+    }
+    let side = s.shows_sidebar();
+    if side
+        && ((!*s.sidebar_open && !s.peek_state().open())
+            || s.nav_surface() != crate::tabs::actions::NavSurface::Tabs)
+    {
+        return None;
+    }
+    if let Route::Session { server, id } = &*s.route {
+        let root = s.root_of(id);
+        if crate::tabs::pins::visible_refs(s)
+            .iter()
+            .any(|r| r.server == *server && r.session_id == root)
+        {
+            let prefix = if side { "pin-" } else { "pin-h-" };
+            return Some(format!("{prefix}{}\0{root}", server.as_str()));
+        }
+    }
+    let uid = s.current_tab_str()?;
+    if side {
+        crate::tabs::sections::laid(s)
+            .visible()
+            .any(|i| s.tabs.get(i).is_some_and(|t| t.uid_eq(uid)))
+            .then(|| format!("sec-tab-{uid}"))
+    } else {
+        Some(format!("t-{uid}"))
+    }
 }

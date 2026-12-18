@@ -3443,6 +3443,11 @@ interface UiIconButtonProps {
     disabled?: boolean;
     /** A toggle button's pressed state. */
     pressed?: boolean;
+    /**
+     * A disclosure button's expanded state (`aria-expanded`), for triggers opening a non-menu popover.
+     * @since 1.22
+     */
+    expanded?: boolean;
     /** The icon's color, instead of the variant's. */
     color?: Color;
     /** A published command id whose shortcut its tooltip shows after the `help` text, as keycaps. */
@@ -13133,7 +13138,7 @@ interface ComposerService {
      */
     SendAttachment(id: string): boolean;
     /**
-     * True when the composer has neither text nor any file/quote/note attachment.
+     * True when the active draft has no text, files, quotes, or notes. Files still loading or uploading count as attachments.
      * @since 1.22
      */
     IsEmpty(): boolean;
