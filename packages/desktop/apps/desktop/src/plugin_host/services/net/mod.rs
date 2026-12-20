@@ -58,23 +58,43 @@ pub(super) fn relative_path(path: String, directory: String) -> JsResult<Option<
 /// Constrains server/RPC requests from a remote package plugin to its originating server so
 /// neither an explicit `options.server` nor the `local:` prefix (or `app_half`'s default) can
 /// reach the local sidecar or a different remote server.
+pub(super) fn validate_server_path(path: &str) -> Result<(), String> {
+    let clean = path.strip_prefix("local:").unwrap_or(path);
+    if !clean.starts_with('/')
+        || clean.starts_with("//")
+        || clean.contains('\\')
+        || clean.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(format!("Server request path must start with '/': {path:?}"));
+    }
+    Ok(())
+}
+
 pub(super) fn enforce_server_scope(
     origin_server: Option<&str>,
     explicit_server: Option<String>,
     path: &str,
 ) -> Result<Option<String>, String> {
+    validate_server_path(path)?;
     let Some(origin) = origin_server else {
         return Ok(explicit_server);
     };
-    if path.starts_with("local:") {
+    let norm = origin.trim_end_matches('/');
+    let is_own = (fs_net_env().own_server)().is_some_and(|s| s.base.trim_end_matches('/') == norm);
+    if path.starts_with("local:") && !is_own {
         return Err("Remote plugin cannot target the local server".to_owned());
     }
-    if let Some(ref target) = explicit_server
-        && target.trim_end_matches('/') != origin.trim_end_matches('/')
-    {
-        return Err(format!("Remote plugin cannot target server {target:?}"));
+    if let Some(ref target) = explicit_server {
+        let local_alias = is_own
+            && matches!(
+                target.as_str(),
+                opencode_kit::servers::ServerScope::LOCAL | opencode_kit::servers::ServerKey::SIDECAR
+            );
+        if !local_alias && target.trim_end_matches('/') != norm {
+            return Err(format!("Remote plugin cannot target server {target:?}"));
+        }
     }
-    Ok(Some(origin.trim_end_matches('/').to_owned()))
+    Ok(Some(norm.to_owned()))
 }
 
 /// Attaches handwritten `RequestAsync` onto the `Server` service object (lenient method-case

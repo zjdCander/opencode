@@ -194,7 +194,7 @@ pub(in crate::plugin_host::runtime) fn on_native_loading_ready(app: &mut App, id
     let can_start = !plugins.is_disabled(id)
         && !sync::has_pending_teardown(id)
         && p.trust.allows()
-        && (p.manifest.stores.is_empty() || stores::answers_for(id));
+        && (p.manifest.stores.is_empty() || stores::answers_for(&plugins.record_key(id)));
     if can_start {
         match precompile::arm_loading_wait(app, id, origin_key, rune::time::now()) {
             precompile::LoadingWaitAction::StartNow => {}
@@ -376,10 +376,7 @@ impl PluginLifecycleHost for App {
             #[cfg(not(target_arch = "wasm32"))] R::CommitAppliedPackageVersion { id, target_ver } => sidecar::commit_applied_version(self, id, target_ver),
             #[cfg(not(target_arch = "wasm32"))] R::SettlePendingImageDecodes => {
                 let pending = self.plugins.shared.images.borrow().pending_decodes();
-                if !pending.is_empty() {
-                    let deadline = rune::time::now() + Duration::from_millis(2500);
-                    while !pending.iter().all(rune::Image::is_ready) && rune::time::now() < deadline { std::thread::sleep(Duration::from_millis(2)); }
-                }
+                if !pending.is_empty() { services::images::wait_for_decodes(&pending); }
             }
             #[cfg(feature = "alloc-sites")] R::PublishMemoryVms => memory::publish_vms(self),
             R::SaveRecord(id) => save_record(self, id, None),
@@ -435,7 +432,19 @@ impl PluginLifecycleHost for App {
     }
     fn check_zero_vm_quiescent(&self, now: f64, tx: &Tx) -> bool { poll_state::check_zero_vm_quiescent(self, now, tx) }
     fn check_quiescent(&self, snap: PollSnap, tx: &mut Tx) -> bool { poll_state::check_quiescent(self, to_poll_snap(snap), tx) }
-    fn settle_poll(&self, snap: PollSnap, changed: bool, asked: bool, dormant_serviced: bool, tx: &mut Tx) { poll_state::settle(self, to_poll_snap(snap), changed, asked, dormant_serviced, tx); }
+    fn settle_poll(&self, snap: PollSnap, changed: bool, asked: bool, dormant_serviced: bool, tx: &mut Tx) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(due) = services::askpass::next_retry_deadline()
+            && due <= rune::time::Instant::now()
+        {
+            services::askpass::retry_pending_wakes();
+        }
+        poll_state::settle(self, to_poll_snap(snap), changed, asked, dormant_serviced, tx);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(due) = services::askpass::next_retry_deadline() {
+            tx.wake_after(due.saturating_duration_since(rune::time::Instant::now()));
+        }
+    }
     fn poll_media_untracked(&self) -> PollMediaBatch {
         let (img_changed, media_changed, audio_levels, video_changes) = poll_state::poll_media(plugins_untracked(self));
         PollMediaBatch { img_changed, media_changed, audio_levels, video_changes }
