@@ -1,23 +1,32 @@
-//! Lazy WebAssembly code-splitting boundary (`#[rune::split("settings_about")]`) for
+//! Lazy WebAssembly code-splitting boundary (`#[rune::split("settings", symbol = "settings_about")]`) for
 //! `opencode-feature-settings`' About page (`pages::about` view, credits, `legal.svg.body`,
 //! web brush SVG fetch/sanitizer, wordmark scramble poll, and third-party notices dialog).
 //!
 //! `opencode-feature-settings` has no `build.rs` check-cfg for `rune_wasm_split`, so its
 //! `pages::about::split_bridge` compiles under `target_arch = "wasm32"`. Unsplit `wasm32`
-//! builds install hooks synchronously via [`install_eager`] before Frame 0; split `wasm32`
-//! builds wire [`setup_waker`] and [`on_close`] through `HookSplitSpec`
-//! (`HookMode::Retryable`, `StaleToast::Once`) with `0` new `App` fields and only fetch the
-//! chunk when the user visits Settings › About. `WRITERS_COUNT`, `FALLBACK_OTHERS`, `Wordmark`,
-//! and `NoticesState` stay eager.
+//! builds install both `AboutCoreOps` and hooks synchronously via [`install_eager`] before
+//! Frame 0; split `wasm32` builds wire [`setup_waker`] and [`on_close`] through `HookSplitSpec`
+//! (`HookMode::Retryable`, `StaleToast::Once`) with `0` new `App` fields, wait until `settings` is
+//! loaded, and install `AboutCoreOps` and hooks together from `settings` once the user visits
+//! Settings › About. `WRITERS_COUNT`, `FALLBACK_OTHERS`, `Wordmark`, and `NoticesState` stay
+//! eager.
 
 // `deny` instead of `forbid`: `#[rune::split]` expands `#[allow(unsafe_code)]` with
 // `#[unsafe(link_section)]` / `extern "C"` under `all(target_arch = "wasm32", rune_wasm_split)`.
 #![deny(unsafe_code)]
 
+#[cfg(target_arch = "wasm32")]
+#[path = "providers_split.rs"]
+mod providers_split;
+
 #[cfg(all(target_arch = "wasm32", not(rune_wasm_split)))]
 #[inline]
 pub(super) fn install_eager() {
-    opencode_feature_settings::pages::about::split_bridge::install_for::<crate::App>();
+    use opencode_feature_settings::pages::about::split_bridge;
+
+    split_bridge::install_core_ops(split_bridge::build_core_ops::<crate::App>());
+    split_bridge::install_for::<crate::App>();
+    providers_split::install_eager();
 }
 
 #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
@@ -120,6 +129,9 @@ mod imp {
 
     #[inline(never)]
     fn install_hooks(s: &mut App, tx: &mut Tx) {
+        if !split_bridge::has_core_ops() {
+            split_bridge::install_core_ops(split_bridge::build_core_ops::<App>());
+        }
         split_bridge::install_for::<App>();
         let deferred = split_bridge::take_deferred();
         let visible = about_visible(s);
@@ -141,7 +153,7 @@ mod imp {
         use super::install_hooks;
         use crate::surfaces::split::hook_driver::HookModule;
 
-        #[rune::split("settings_about")]
+        #[rune::split("settings", symbol = "settings_about")]
         pub(super) async fn load_settings_about_module() -> HookModule {
             HookModule(install_hooks)
         }
@@ -162,16 +174,19 @@ mod imp {
             cancel_if_unsettled(s, Some(tx));
             return false;
         }
+        if !rune::split::is_chunk_loaded("settings") {
+            return false;
+        }
         SPEC.poll(s, tx)
     }
 
-    /// Wires the `jobs.poll`-backed `App::deliverer()` waker before Frame 0 with no chunk fetch.
+    /// Wires the `jobs.poll`-backed `App::deliverer()` wakers before Frame 0 with no chunk fetch.
     pub(in super::super) fn setup_waker(s: &mut App, waker: Waker) {
-        SPEC.setup_waker(s, waker);
+        SPEC.setup_waker(s, waker.clone());
+        super::providers_split::setup_waker(s, waker);
     }
 
-    /// Cancels any unsettled load once the user leaves About and drives queued requests while visible.
-    pub(in super::super) fn poll_if_pending(s: &mut App, tx: &mut Tx) -> bool {
+    fn poll_self_if_pending(s: &mut App, tx: &mut Tx) -> bool {
         if split_bridge::is_ready() || !split_bridge::has_pending_view() {
             return false;
         }
@@ -185,12 +200,18 @@ mod imp {
         false
     }
 
+    /// Cancels any unsettled load once the user leaves About or Providers and drives queued
+    /// requests while visible.
+    pub(in super::super) fn poll_if_pending(s: &mut App, tx: &mut Tx) -> bool {
+        poll_self_if_pending(s, tx) | super::providers_split::poll_if_pending(s, tx)
+    }
+
     /// Cancels any unsettled load when Settings closes so the next visit starts with a fresh deadline.
     pub(in super::super) fn on_settings_closed(s: &mut App) {
-        if split_bridge::is_ready() || !split_bridge::has_pending_view() {
-            return;
+        if !split_bridge::is_ready() && split_bridge::has_pending_view() {
+            cancel_if_unsettled(s, None);
         }
-        cancel_if_unsettled(s, None);
+        super::providers_split::on_settings_closed(s);
     }
 
     /// Discards pending requests and resets unsettled driver state on window close.
@@ -199,5 +220,6 @@ mod imp {
         if split_bridge::take_driver_reset() {
             reset_unsettled_driver(s);
         }
+        super::providers_split::on_close(s);
     }
 }
