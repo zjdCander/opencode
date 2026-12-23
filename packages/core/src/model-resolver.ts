@@ -24,7 +24,7 @@ import { Npm } from "@opencode/util/npm"
 import { isRecord } from "@opencode/util/record"
 import { Provider } from "./provider.js"
 import { acceptsLiteLLMToken, isLiteLLMProvider } from "./oauth/litellm.js"
-import { inheritedSettings, transcriptionEntrypoints } from "./model/inherit.js"
+import { foreignConnectionKeys, inheritedSettings, transcriptionEntrypoints } from "./model/inherit.js"
 import { ProviderPackages } from "./provider-packages.js"
 
 export class VariantUnavailableError extends Schema.TaggedError<VariantUnavailableError>()(
@@ -263,6 +263,12 @@ const resolveCatalogModel = Effect.fn("ModelResolver.resolveCatalogModel")(funct
     try: () => module.model(resolved.modelID ?? resolved.id, settings),
     catch: (cause) => constructionError(resolved, cause),
   })
+  if (!isPackageModel(built))
+    return yield* constructionError(
+      resolved,
+      new TypeError(`Provider package ${resolved.package ?? "unknown"} model() did not return a model`),
+    )
+  if (built.kind !== "language") return yield* unsupported(resolved)
   return yield* Effect.try({
     try: () => {
       const timeouts = Provider.timeouts(configured, resolved.family)
@@ -367,24 +373,6 @@ const defaultEncoding = (
     : undefined
 }
 
-// Connection settings a provider's plugin sets or reads for the whole provider, which only its own package paths take.
-// Its models on other packages (Azure's Claude models on anthropic-compatible) would send them as provider options.
-const CONNECTION_SETTINGS: Record<string, { package: string; keys: ReadonlyArray<string> }> = {
-  [Provider.ID.azure]: {
-    package: "@opencode/ai/providers/azure",
-    keys: ["resourceName", "apiVersion", "useDeploymentBasedUrls"],
-  },
-  [Provider.ID.googleVertex]: { package: "@opencode/ai/providers/google-vertex", keys: ["project", "location"] },
-  "cloudflare-workers-ai": { package: "@opencode/ai/providers/cloudflare-workers-ai", keys: ["accountId"] },
-}
-
-const foreignConnectionKeys = (model: RuntimeInfo, specifier: string) => {
-  // A provider declared with `canonical` copies its canonical provider's settings, so it takes the same exclusions.
-  const id = model.canonical ?? model.providerID
-  const connection = Object.hasOwn(CONNECTION_SETTINGS, id) ? CONNECTION_SETTINGS[id] : undefined
-  return connection === undefined || specifier.startsWith(connection.package) ? [] : connection.keys
-}
-
 /** Settings and package loading shared by every model type: credentials, variables, canonical provider, overlays. */
 const loadCatalogPackage = Effect.fn("ModelResolver.loadCatalogPackage")(function* (
   model: RuntimeInfo,
@@ -418,6 +406,9 @@ const loadCatalogPackage = Effect.fn("ModelResolver.loadCatalogPackage")(functio
 })
 
 type MediaModel = ImageModel | VideoModel | DecisionModel | TranscriptionModel | SpeechModel
+type PackageModel = ReturnType<Provider.Package["model"]>
+
+const isPackageModel = (value: unknown): value is PackageModel => isRecord(value) && typeof value.kind === "string"
 
 /**
  * Builds an image, video, decision, transcription or speech model from its catalog package. The entrypoint
@@ -426,16 +417,21 @@ type MediaModel = ImageModel | VideoModel | DecisionModel | TranscriptionModel |
  */
 const fromCatalogMedia = Effect.fn("ModelResolver.fromCatalogMedia")(function* <Runtime extends MediaModel>(
   model: RuntimeInfo,
-  is: (model: LanguageModel | MediaModel) => model is Runtime,
+  is: (model: PackageModel) => model is Runtime,
   credential?: Credential.Value,
   dependencies?: Dependencies,
 ) {
   const { resolved, configured, module, settings } = yield* loadCatalogPackage(model, credential, dependencies)
   const timeouts = Provider.timeouts(configured, resolved.family)
   const runtime = yield* Effect.try({
-    try: (): LanguageModel | MediaModel => module.model(resolved.modelID ?? resolved.id, settings),
+    try: () => module.model(resolved.modelID ?? resolved.id, settings),
     catch: (cause) => constructionError(resolved, cause),
   })
+  if (!isPackageModel(runtime))
+    return yield* constructionError(
+      resolved,
+      new TypeError(`Provider package ${resolved.package ?? "unknown"} model() did not return a model`),
+    )
   // Catalog and config compatibility tell a decision route how its host takes media, as chat does above.
   const mediaInput = resolved.compatibility?.mediaInput
   const adapted =
@@ -458,7 +454,7 @@ const fromCatalogMedia = Effect.fn("ModelResolver.fromCatalogMedia")(function* <
 
 const byKind =
   <K extends MediaModel["kind"]>(kind: K) =>
-  (model: LanguageModel | MediaModel): model is Extract<MediaModel, { readonly kind: K }> =>
+  (model: PackageModel): model is Extract<MediaModel, { readonly kind: K }> =>
     model.kind === kind
 
 const constructionError = (model: RuntimeInfo, cause: unknown) =>
