@@ -1,5 +1,4 @@
 import { Effect, Option, Schema, Stream } from "effect"
-import { Tool } from "@opencode/schema/tool"
 import { Api } from "../api.js"
 import type { EndpointInput } from "../route/endpoint.js"
 import { Protocol } from "../route/protocol.js"
@@ -16,6 +15,7 @@ import {
   type NativeOptions,
   type TextPart,
   type ToolCallPart,
+  type ToolContent,
   type ToolDefinition,
 } from "../schema/index.js"
 import { reportedCode } from "../utils/provider-codes.js"
@@ -138,6 +138,7 @@ const Options = Schema.Struct({
 const decodeOptions = ProviderShared.validateWith(Schema.decodeUnknownEffect(Options))
 
 export type GeminiBody = {
+  readonly cacheControl?: { readonly mode: "OFF" }
   readonly cachedContent?: string
   readonly contents: ReadonlyArray<GeminiContent>
   readonly labels?: Readonly<Record<string, string>>
@@ -374,7 +375,7 @@ const lowerMessages = Effect.fnUntraced(function* (request: TextRequest) {
         })
         continue
       }
-      const content: ReadonlyArray<Tool.Content> = part.result.value
+      const content: ReadonlyArray<ToolContent> = part.result.value
       const text = content.filter((item) => item.type === "text").map((item) => item.text)
       const media: GeminiInlineDataPart[] = []
       for (const item of content) {
@@ -442,6 +443,10 @@ const fromRequest = Effect.fn("Gemini.fromRequest")(function* (
   }
 
   return {
+    // Gemini Developer API only; Vertex AI (and gateways that may route to it) reject cacheControl.
+    ...(request.cache === "none" && request.model.provider === "google"
+      ? { cacheControl: { mode: "OFF" as const } }
+      : {}),
     cachedContent: options.cachedContent,
     contents: yield* lowerMessages(request),
     safetySettings: options.safetySettings,
