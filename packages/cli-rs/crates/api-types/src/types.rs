@@ -53,6 +53,8 @@ pub type ServerInfoOutput = ServerInfo;
 pub struct PairingCodeExperimental {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    #[serde(rename = "p2pPublished", default, skip_serializing_if = "Option::is_none")]
+    pub p2p_published: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -12687,11 +12689,6 @@ DeviceCapability {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-pub struct DeviceStatusUnpaired {
-    pub r#type: tag::Unpaired,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct DeviceStatusOffline {
     pub r#type: tag::Offline,
 }
@@ -12718,11 +12715,6 @@ pub struct DeviceTransportP2p {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-pub struct DeviceTransportWebsocket {
-    pub r#type: tag::Websocket,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct DeviceTransportHttp {
     pub r#type: tag::Http,
 }
@@ -12732,7 +12724,6 @@ pub struct DeviceTransportHttp {
 #[serde(untagged)]
 pub enum DeviceTransport {
     P2p(DeviceTransportP2p),
-    Websocket(DeviceTransportWebsocket),
     Http(DeviceTransportHttp),
     /// A member this client does not know, kept as it arrived.
     Unknown(serde_json::Value),
@@ -12748,7 +12739,6 @@ impl DeviceTransport {
     pub fn from_raw(raw: &crate::de::Raw) -> Result<Self, serde_json::Error> {
         match raw.field("type").as_str() {
             Some("p2p") => raw.variant().map(Self::P2p),
-            Some("websocket") => raw.variant().map(Self::Websocket),
             Some("http") => raw.variant().map(Self::Http),
             _ => raw.unknown().map(Self::Unknown),
         }
@@ -12760,7 +12750,6 @@ impl DeviceTransport {
     pub fn tag(&self) -> &str {
         match self {
             Self::P2p(value) => value.r#type.as_str(),
-            Self::Websocket(value) => value.r#type.as_str(),
             Self::Http(value) => value.r#type.as_str(),
             Self::Unknown(value) => value.get("type").and_then(serde_json::Value::as_str).unwrap_or_default(),
         }
@@ -12835,7 +12824,6 @@ pub struct DeviceStatusIncompatible {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum DeviceStatus {
-    Unpaired(DeviceStatusUnpaired),
     Offline(DeviceStatusOffline),
     Online(DeviceStatusOnline),
     Incompatible(DeviceStatusIncompatible),
@@ -12852,7 +12840,6 @@ impl<'de> Deserialize<'de> for DeviceStatus {
 impl DeviceStatus {
     pub fn from_raw(raw: &crate::de::Raw) -> Result<Self, serde_json::Error> {
         match raw.field("type").as_str() {
-            Some("unpaired") => raw.variant().map(Self::Unpaired),
             Some("offline") => raw.variant().map(Self::Offline),
             Some("online") => raw.variant().map(Self::Online),
             Some("incompatible") => raw.variant().map(Self::Incompatible),
@@ -12865,7 +12852,6 @@ impl DeviceStatus {
     /// The `type` tag, also of an unknown member.
     pub fn tag(&self) -> &str {
         match self {
-            Self::Unpaired(value) => value.r#type.as_str(),
             Self::Offline(value) => value.r#type.as_str(),
             Self::Online(value) => value.r#type.as_str(),
             Self::Incompatible(value) => value.r#type.as_str(),
@@ -12879,7 +12865,9 @@ pub struct DeviceInfo {
     pub id: String,
     #[serde(default, deserialize_with = "crate::de::double_option", skip_serializing_if = "Option::is_none")]
     pub name: Option<Option<String>>,
-    pub capabilities: Vec<DeviceCapability>,
+    #[serde(rename = "workerName", default, skip_serializing_if = "Option::is_none")]
+    pub worker_name: Option<String>,
+    pub capability: DeviceCapability,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy: Option<bool>,
     #[serde(default, deserialize_with = "crate::de::double_option", skip_serializing_if = "Option::is_none")]
@@ -12926,32 +12914,13 @@ pub struct DeviceSelfKeyResult {
     pub id: String,
     #[serde(rename = "serverPub")]
     pub server_pub: String,
+    #[serde(rename = "serverPeerId")]
+    pub server_peer_id: String,
     pub relays: Vec<String>,
 }
 
 /// Output of `Client::experimental_device_self_key`.
 pub type ExperimentalDeviceSelfKeyOutput = DeviceSelfKeyResult;
-
-/// Input of `Client::experimental_device_self_worker_register`.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct ExperimentalDeviceSelfWorkerRegisterInput {
-    pub key: String,
-    pub name: Option<String>,
-    pub platform: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-pub struct DeviceSelfWorkerResult {
-    pub id: String,
-    #[serde(rename = "workerId")]
-    pub worker_id: String,
-    #[serde(rename = "serverPub")]
-    pub server_pub: String,
-    pub relays: Vec<String>,
-}
-
-/// Output of `Client::experimental_device_self_worker_register`.
-pub type ExperimentalDeviceSelfWorkerRegisterOutput = DeviceSelfWorkerResult;
 
 /// Input of `Client::experimental_pair_create`.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -12965,10 +12934,35 @@ pub struct DevicePairResult {
     pub id: String,
     pub code: String,
     pub expires: i64,
+    #[serde(rename = "serverPub", default, skip_serializing_if = "Option::is_none")]
+    pub server_pub: Option<String>,
+    #[serde(rename = "p2pPublished", default, skip_serializing_if = "Option::is_none")]
+    pub p2p_published: Option<bool>,
 }
 
 /// Output of `Client::experimental_pair_create`.
 pub type ExperimentalPairCreateOutput = DevicePairResult;
+
+/// Input of `Client::experimental_pair_join`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExperimentalPairJoinInput {
+    pub code: String,
+    pub key: String,
+    pub sig: String,
+    pub name: Option<String>,
+    pub platform: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct DevicePairJoinResult {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "serverPub")]
+    pub server_pub: String,
+}
+
+/// Output of `Client::experimental_pair_join`.
+pub type ExperimentalPairJoinOutput = DevicePairJoinResult;
 
 /// Input of `Client::experimental_pair_cancel`.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -12993,12 +12987,12 @@ DevicePairState {
 }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeviceSummary {
     pub id: String,
     #[serde(default, deserialize_with = "crate::de::double_option", skip_serializing_if = "Option::is_none")]
     pub name: Option<Option<String>>,
-    pub capabilities: Vec<DeviceCapability>,
+    pub capability: DeviceCapability,
     #[serde(default, deserialize_with = "crate::de::double_option", skip_serializing_if = "Option::is_none")]
     pub platform: Option<Option<String>>,
 }
@@ -16163,8 +16157,8 @@ pub mod tag {
         Snapshot = "snapshot", Streaming = "streaming", String = "string", Subagent = "subagent", Summary = "summary",
         Synthetic = "synthetic", System = "system", Text = "text", Through = "through", Tool = "tool",
         TuiCommandExecute = "tui.command.execute", TuiPromptAppend = "tui.prompt.append",
-        TuiSessionSelect = "tui.session.select", TuiToastShow = "tui.toast.show", Unpaired = "unpaired", Uri = "uri",
-        User = "user", VcsBranchUpdated = "vcs.branch.updated", Video = "video", Webrtc = "webrtc",
+        TuiSessionSelect = "tui.session.select", TuiToastShow = "tui.toast.show", Uri = "uri", User = "user",
+        VcsBranchUpdated = "vcs.branch.updated", Video = "video", Webrtc = "webrtc",
         WebsearchUpdated = "websearch.updated", Websocket = "websocket", WorktreeResolved = "worktree.resolved",
         WorktreeUpdated = "worktree.updated",
     }

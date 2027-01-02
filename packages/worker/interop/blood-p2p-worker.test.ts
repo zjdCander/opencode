@@ -2,9 +2,9 @@
  * Live cross-language end-to-end test: pure-Blood `opencode-link` binary <-> Bun `@anomaly/p2p` host.
  *
  * Exercises:
- * 1. 128-bit token link pairing (`opencode-pair-token/1`, HKDF-SHA256, relay `pair_lookup`, 1-RTT `TokenReq`/`TokenResp`)
- * 2. Persistent `home.json` + `identity.key`
- * 3. `opencode-link run` connecting over `opencode-link/1` + Noise XX `msg1`
+ * 1. 128-bit token link pairing (`opencode-pair-token/2`, HKDF-SHA256, relay `pair_lookup`, 1-RTT `TokenReq`/`TokenResp`)
+ * 2. Persistent `servers.json` + `identity.key`
+ * 3. `opencode-link run` connecting over `opencode-link/1` and sending a length-prefixed `hello`
  * 4. Wire `CloseReason.Revoked` delivery -> `refused` tombstone + clean process exit + `status` check
  *
  * Run:
@@ -49,6 +49,7 @@ const hostEp = await bind({
       if (!reqFrame) throw new Error("no TokenReq")
       const { id, req } = await table.claim(reqFrame)
       const resp = await table.respond(id, hostSeed, {
+        serverSigAlg: 1,
         serverPub: hostEp.publicKey,
         deviceId: "gpu",
         assignedName: req.name,
@@ -61,8 +62,11 @@ const hostEp = await bind({
     } else if (proto === "opencode-link/1") {
       const stream = await conn.acceptStream()
       if (!stream) throw new Error("no link stream")
-      const msg1 = await stream.read()
-      if (!msg1 || msg1.length !== 32) throw new Error("bad msg1 len")
+      const first = await stream.read()
+      if (!first || first.length < 5) throw new Error("missing hello frame")
+      const len = new DataView(first.buffer, first.byteOffset, 4).getUint32(0, false)
+      const hello = JSON.parse(new TextDecoder().decode(first.subarray(4, 4 + len)))
+      if (hello.type !== "hello" || hello.protocol !== 5) throw new Error(`bad hello: ${JSON.stringify(hello)}`)
       linkConnected = true
       conn.abort(CloseReason.Revoked, { lingerMs: 200 })
     }

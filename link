@@ -83,6 +83,24 @@ case "$os" in
                 exit 1
                 ;;
         esac
+        is_musl=false
+        for ld in /lib/ld-musl-*.so.1 /usr/lib/ld-musl-*.so.1; do
+            if [ -e "$ld" ]; then
+                is_musl=true
+                break
+            fi
+        done
+        if [ "$is_musl" = "false" ] && command -v ldd >/dev/null 2>&1; then
+            if ldd --version 2>&1 | grep -qi musl; then
+                is_musl=true
+            fi
+        fi
+        if [ "$is_musl" = "true" ]; then
+            if ! command -v ldd >/dev/null 2>&1 || ! ldd --version 2>&1 | grep -qiE 'glibc|gnu libc'; then
+                err "Unsupported Linux libc: musl (e.g. Alpine) is not supported; opencode-link requires glibc."
+                exit 1
+            fi
+        fi
         ;;
 esac
 
@@ -285,7 +303,7 @@ fi
 
 if [ "$#" -eq 1 ]; then
     case "$1" in
-        join|pubkey|add-server|remove-server|run|serve|start|stop|status|install|uninstall|stdio|version|help|-h|--help|-V|--version)
+        join|remove-server|run|serve|start|stop|status|install|uninstall|version|help|-h|--help|-V|--version)
             ;;
         *)
             exec "$BIN_PATH" join --install -- "$1"
@@ -295,43 +313,121 @@ fi
 
 if [ "$#" -gt 0 ]; then
     is_join=false
+    prepend_join=false
     has_install_flag=false
+    has_join_flag=false
+    has_meta_flag=false
     skip_next=false
+    after_dd=false
     found_subcmd=false
     for arg in "$@"; do
         if [ "$skip_next" = "true" ]; then
             skip_next=false
             continue
         fi
+        if [ "$after_dd" = "true" ]; then
+            if [ "$found_subcmd" = "false" ]; then
+                found_subcmd=true
+                is_join=true
+                prepend_join=true
+            fi
+            break
+        fi
         case "$arg" in
             --)
-                break
+                after_dd=true
+                ;;
+            -h|--help|-V|--version)
+                has_meta_flag=true
                 ;;
             --install|--no-install)
                 has_install_flag=true
                 ;;
-            --state|--name|--relay|--stun|--pub|--device-id)
+            --server|--relay)
+                has_join_flag=true
                 skip_next=true
                 ;;
+            --state|--name|--stun|--pub)
+                skip_next=true
+                ;;
+            --json|--reload|--no-reload|--no-udp)
+                ;;
             -*)
+                # Unpadded 22-char base64url pairing tokens can start with '-' or '--'.
+                if [ "$found_subcmd" = "false" ] && [ "${#arg}" -eq 22 ]; then
+                    case "$arg" in
+                        *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-]*)
+                            ;;
+                        *)
+                            found_subcmd=true
+                            is_join=true
+                            prepend_join=true
+                            ;;
+                    esac
+                fi
                 ;;
             *)
                 if [ "$found_subcmd" = "false" ]; then
                     found_subcmd=true
-                    if [ "$arg" = "join" ]; then
-                        is_join=true
-                    fi
+                    case "$arg" in
+                        join)
+                            is_join=true
+                            ;;
+                        remove-server|run|serve|start|stop|status|install|uninstall|version|help)
+                            ;;
+                        *)
+                            is_join=true
+                            prepend_join=true
+                            ;;
+                    esac
                 fi
                 ;;
         esac
     done
-    if [ "$is_join" = "true" ] && [ "$has_install_flag" = "false" ]; then
+    if [ "$has_meta_flag" = "true" ]; then
+        is_join=false
+        prepend_join=false
+    elif [ "$found_subcmd" = "false" ] && [ "$has_join_flag" = "true" ]; then
+        is_join=true
+        prepend_join=true
+    fi
+    if [ "$prepend_join" = "true" ]; then
+        if [ "$has_install_flag" = "false" ]; then
+            set -- join --install "$@"
+        else
+            set -- join "$@"
+        fi
+    elif [ "$is_join" = "true" ] && [ "$has_install_flag" = "false" ]; then
         set -- --install "$@"
     fi
     exec "$BIN_PATH" "$@"
 fi
 
 info "Installed opencode-link ${specific_version} to ${BIN_PATH}"
+
+service_installed=false
+service_bin=""
+case "$os" in
+    linux)
+        if [ -f "${HOME}/.config/systemd/user/opencode-link.service" ]; then
+            service_installed=true
+            service_bin="${XDG_STATE_HOME:-$HOME/.local/state}/opencode-link/bin/opencode-link"
+        fi
+        ;;
+    darwin)
+        if [ -f "${HOME}/Library/LaunchAgents/ai.opencode.link.plist" ]; then
+            service_installed=true
+            service_bin="${XDG_STATE_HOME:-$HOME/Library/Application Support}/opencode-link/bin/opencode-link"
+        fi
+        ;;
+esac
+if [ "$service_installed" = "true" ]; then
+    if [ "$need_download" = "true" ] || [ ! -f "$service_bin" ] || ! cmp -s "$BIN_PATH" "$service_bin"; then
+        info "Updating installed opencode-link service..."
+        "$BIN_PATH" install
+    fi
+fi
+
 case ":${PATH:-}:" in
     *":${INSTALL_DIR}:"*)
         ;;

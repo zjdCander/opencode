@@ -3,7 +3,7 @@ import { Devices } from "@opencode/core/device"
 import { PersistentPty } from "@opencode/core/persistent-pty"
 import { ForbiddenError, UnauthorizedError } from "@opencode/protocol/errors"
 import { Effect } from "effect"
-import { HttpServerRequest, HttpServerResponse } from "effect/http"
+import { HttpEffect, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { HttpApiBuilder } from "effect/http-api"
 import { Api } from "../api"
 import { ServerAuth } from "../auth"
@@ -53,7 +53,7 @@ export const ServerHandler = HttpApiBuilder.group(Api, "server.server", (handler
             experimental: {
               devices: {
                 management: true,
-                p2pPairing: deviceP2p.isAvailable() && (yield* denied) === undefined,
+                p2pPairing: deviceP2p.isAvailable() && relays.length > 0 && (yield* denied) === undefined,
                 relays,
               },
             },
@@ -70,7 +70,7 @@ export const ServerHandler = HttpApiBuilder.group(Api, "server.server", (handler
           return {
             code: issued.code,
             expires_in: issued.expires_in,
-            experimental: { id: issued.id },
+            experimental: { id: issued.id, p2pPublished: issued.p2pPublished },
           }
         }),
       )
@@ -89,6 +89,9 @@ export const ServerHandler = HttpApiBuilder.group(Api, "server.server", (handler
               HttpServerResponse.setHeader("cache-control", "no-store"),
             )
           }
+          yield* HttpEffect.appendPreResponseHandler((_request, response) =>
+            Effect.succeed(HttpServerResponse.setHeader(response, "cache-control", "private, no-store")),
+          )
           if (yield* devicesFlag) {
             const consumed = yield* pairing.consumeHttp(ctx.params.code)
             if (!consumed.ok) {
@@ -101,7 +104,7 @@ export const ServerHandler = HttpApiBuilder.group(Api, "server.server", (handler
             yield* pairing.setPairedDevice(consumed.id, {
               id: created.device.id,
               ...(created.device.name !== null ? { name: created.device.name } : {}),
-              capabilities: ["client"],
+              capability: "client",
             })
             return { token: created.token }
           }

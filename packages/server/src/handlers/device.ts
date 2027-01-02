@@ -12,7 +12,7 @@ import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { describeRefusal, NotSent } from "@opencode/core/machine/driver"
 import { Identity } from "@opencode/core/machine/identity"
 import { Machines } from "@opencode/core/machine/machines"
-import { CloseReason, type CloseReasonCode, P2p } from "@opencode/core/machine/p2p"
+import { CloseReason, type CloseReasonCode, P2p, SigAlg } from "@opencode/core/machine/p2p"
 import { DEFAULT_RELAY_URL, type TokenPairTable } from "@opencode/core/machine/p2p-binding"
 import { PushList } from "@opencode/core/push/list"
 import { AbsolutePath } from "@opencode/core/schema"
@@ -38,7 +38,7 @@ import type { Machine } from "@opencode/schema/machine"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Global } from "@opencode/util/global"
-import { Context, Effect, Layer, Option, Schedule, Schema, Scope, Semaphore, Stream } from "effect"
+import { Context, Effect, Fiber, Layer, Option, Schedule, Schema, Scope, Semaphore, Stream } from "effect"
 import type { HttpServerRequest } from "effect/http"
 import { HttpApiSchema } from "effect/http-api"
 import { ServerAuth } from "../auth"
@@ -58,14 +58,10 @@ const RESUME = Schedule.max([Schedule.spaced("500 millis"), Schedule.during("15 
 
 function toDeviceStatus(status: Machine.Status): Device.Status {
   if (status.type !== "online") return status
-  const connection: Device.Transport | undefined =
-    status.connection?.type === "blood-p2p"
-      ? { type: "p2p", ...(status.connection.route !== undefined ? { route: status.connection.route } : {}) }
-      : status.connection
   return {
     type: "online",
     ...(status.version !== undefined ? { version: status.version } : {}),
-    ...(connection !== undefined ? { connection } : {}),
+    ...(status.connection !== undefined ? { connection: status.connection } : {}),
   }
 }
 const READ_IN_FLIGHT = globalThis.navigator?.userAgent === "Cloudflare-Workers" ? 4 * 1024 * 1024 : undefined
@@ -90,40 +86,15 @@ const readBaseConfigEntries = (inlineContent?: string) =>
   Effect.gen(function* () {
     const global = yield* Global.Service
     const locations = yield* LocationServiceMap.Service
-    const fs = Option.getOrUndefined(yield* Effect.serviceOption(FSUtil.Service))
     const ref = Location.Ref.make({ directory: AbsolutePath.make(global.config) })
     const inline = readInlineConfigEntries(inlineContent)
-    return Effect.gen(function* () {
-      // If the config Location is already booted, read its live entries; otherwise avoid booting the
-      // cold Location (which initializes ModelsDev and plugins) just to read a server-level flag.
-      if (yield* locations.has(ref)) {
-        if (locations.configEntries) {
-          return yield* locations.configEntries(ref).pipe(Effect.orElseSucceed(() => inline))
-        }
-        return yield* Config.Service.use((config) => config.entries()).pipe(
-          Effect.provide(locations.get(ref)),
-          Effect.orElseSucceed(() => inline),
-        )
-      }
-      if (inline.length > 0) return inline
-      const envContent = process.env.OPENCODE_CONFIG_CONTENT
-      if (envContent) {
-        const parsed = readInlineConfigEntries(envContent)
-        if (parsed.length > 0) return parsed
-      }
-      if (fs) {
-        for (const filename of ["opencode.jsonc", "opencode.json"]) {
-          const text = yield* fs
-            .readFileStringSafe(`${global.config}/${filename}`)
-            .pipe(Effect.orElseSucceed(() => undefined))
-          if (text !== undefined) {
-            const parsed = readInlineConfigEntries(text)
-            if (parsed.length > 0) return parsed
-          }
-        }
-      }
-      return [] as ReadonlyArray<Entry>
-    })
+    // `configEntries` evaluates the real `Config` service (global files, OPENCODE_CONFIG, OPENCODE_CONFIG_CONTENT,
+    // and managed config) without booting a cold Location's plugins or ModelsDev; fall back to `locations.get`
+    // (matching `RemoteAccess.make`) on hand-built maps.
+    const read = locations.configEntries
+      ? locations.configEntries(ref)
+      : Config.Service.use((config) => config.entries()).pipe(Effect.provide(locations.get(ref)))
+    return read.pipe(Effect.orElseSucceed(() => inline))
   })
 
 const baseConfigDevicesEnabled = Effect.gen(function* () {
@@ -168,7 +139,7 @@ export namespace DevicesFlag {
           })
         }),
       ),
-      deps: [App.node, FSUtil.node, Global.node, LocationServiceMap.node],
+      deps: [App.node, Global.node, LocationServiceMap.node],
     })
 
   export const node = configured()
@@ -210,6 +181,15 @@ const deviceRelays = Effect.gen(function* () {
 })
 
 const PAIR_PUBLISH_TIMEOUT_MS = 2_500
+const PAIR_BIND_WAIT_MS = 2_500
+const PAIR_SETTLED_TTL_SECS = 30
+const BIND_RETRY_INITIAL_MS = 2_000
+const BIND_RETRY_MAX_MS = 60_000
+const FATAL_SIGNAL_ERRORS = new Set(["duplicate_login", "auth_failed"])
+
+function relaysEqual(a: ReadonlyArray<string>, b: ReadonlyArray<string>): boolean {
+  return a.length === b.length && a.every((url, index) => url === b[index])
+}
 
 /**
  * Coordinates the server's optional `blood-p2p` listener (`P2p.listen`) with `Devices`, `Machines`,
@@ -231,7 +211,11 @@ export namespace DeviceP2p {
     readonly activeConnections: (deviceId: string) => number
     readonly ensureBound: () => Effect.Effect<void>
     readonly revokeDevice: (deviceId: string) => Effect.Effect<void>
-    readonly registerPairing: (input: { readonly id: string; readonly code: string }) => Effect.Effect<void>
+    readonly registerPairing: (input: {
+      readonly id: string
+      readonly code: string
+      readonly workerOnly?: boolean
+    }) => Effect.Effect<boolean>
     readonly attach: (options: AttachOptions) => Effect.Effect<void, never, Scope.Scope>
     readonly shutdown: () => Effect.Effect<void>
   }
@@ -259,8 +243,24 @@ export namespace DeviceP2p {
         let pairTable: TokenPairTable | undefined
         let configuredRelays: ReadonlyArray<string> | undefined
         let canBind = false
+        let signalFatal = false
         let ensureBound: Effect.Effect<void> | undefined
+        let attachScope: Scope.Scope | undefined
+        let onConfigEnabled: (() => Effect.Effect<void>) | undefined
+        let retryFiber: Fiber.Fiber<void, never> | undefined
+        let retryAttempt = 0
+        let boundAt = 0
         const bindLock = Semaphore.makeUnsafe(1)
+
+        const stopRetryFiber = Effect.suspend(() => {
+          const fiber = retryFiber
+          retryFiber = undefined
+          return fiber ? Fiber.interrupt(fiber) : Effect.void
+        })
+        const cancelRetry = Effect.suspend(() => {
+          retryAttempt = 0
+          return stopRetryFiber
+        })
         const clearPairingEntries = () => {
           for (const entry of pairing.clearP2p()) {
             try {
@@ -292,7 +292,7 @@ export namespace DeviceP2p {
               return
             }
             Effect.runFork(
-              handle.pairPublish(seedCopy, active.seq, status, 300).pipe(
+              handle.pairPublish(seedCopy, active.seq, status, PAIR_SETTLED_TTL_SECS).pipe(
                 Effect.ensuring(Effect.sync(() => seedCopy.fill(0))),
                 Effect.ignore,
               ),
@@ -304,32 +304,24 @@ export namespace DeviceP2p {
             if (event.id !== ServerAuth.PASSWORD_PRINCIPAL_ID) streamTracker.revoke(event.id)
             streamTracker.revoke(DeviceStreamTracker.workerPrincipalId(event.id))
             if (event.tokenHash) streamTracker.revoke(event.tokenHash)
-            if (event.workerId) {
-              if (event.workerId !== ServerAuth.PASSWORD_PRINCIPAL_ID) streamTracker.revoke(event.workerId)
-              streamTracker.revoke(DeviceStreamTracker.workerPrincipalId(event.workerId))
-            }
             if (browserTunnel) {
               if (event.id !== ServerAuth.PASSWORD_PRINCIPAL_ID) yield* browserTunnel.revokePrincipal(event.id)
               if (event.tokenHash) yield* browserTunnel.revokePrincipal(event.tokenHash)
-              if (event.workerId && event.workerId !== ServerAuth.PASSWORD_PRINCIPAL_ID) {
-                yield* browserTunnel.revokePrincipal(event.workerId)
-              }
             }
             if (pushList) {
-              yield* pushList.removeByPrincipal(event.id)
+              if (event.id !== ServerAuth.PASSWORD_PRINCIPAL_ID) yield* pushList.removeByPrincipal(event.id)
               if (event.tokenHash) yield* pushList.removeByPrincipal(event.tokenHash)
-              if (event.workerId) yield* pushList.removeByPrincipal(event.workerId)
             }
             if (handle) {
               yield* handle.revokeDevice(event.id)
-              if (event.workerId) yield* handle.revokeDevice(event.workerId)
             }
           }),
         )
 
-        const unbindEndpoint = (mode: "policy" | "shutdown") =>
+        const unbindEndpoint = (mode: "policy" | "shutdown", expected?: P2p.EndpointHandle) =>
           bindLock.withPermits(1)(
             Effect.gen(function* () {
+              if (expected !== undefined && handle !== expected) return
               const current = handle
               const table = pairTable
               handle = undefined
@@ -350,7 +342,11 @@ export namespace DeviceP2p {
 
         const shutdown = Effect.fn("DeviceP2p.shutdown")(function* () {
           canBind = false
+          signalFatal = false
           ensureBound = undefined
+          attachScope = undefined
+          onConfigEnabled = undefined
+          yield* cancelRetry
           yield* unbindEndpoint("shutdown")
         })
 
@@ -358,7 +354,7 @@ export namespace DeviceP2p {
           Effect.sync(unsubRevoke).pipe(Effect.andThen(shutdown())),
         )
 
-        const currentRelays = (): ReadonlyArray<string> => {
+        const effectiveRelays = (): ReadonlyArray<string> => {
           if (configuredRelays !== undefined) return configuredRelays
           if (handle) {
             const liveUrls = handle.endpoint.signal.urls
@@ -367,15 +363,106 @@ export namespace DeviceP2p {
           return [DEFAULT_RELAY_URL]
         }
 
+        const currentRelays = (): ReadonlyArray<string> => {
+          if (!canBind && !handle) return []
+          return effectiveRelays()
+        }
+
+        // Watch live config changes in the layer (not only inside `attach`) so `p2p: false` and embedded
+        // routes still cancel pending pairing codes and close live streams on `devices: false` or `pair: deny`.
+        let wasEnabled = yield* enabled
+        yield* bus.subscribe(ConfigEvent.Updated).pipe(
+          Stream.runForEach(() =>
+            Effect.gen(function* () {
+              const denied = yield* policyDenied
+              if (denied !== undefined) {
+                canBind = false
+                signalFatal = false
+                yield* cancelRetry
+                yield* pairing.cancelAll("policy")
+                streamTracker.revokeAllPaired()
+                if (browserTunnel) {
+                  yield* browserTunnel.revokeMatching(
+                    (id) => id !== undefined && id !== ServerAuth.PASSWORD_PRINCIPAL_ID,
+                  )
+                }
+                yield* unbindEndpoint("policy")
+                return
+              }
+              const nowEnabled = yield* enabled
+              if (!nowEnabled) {
+                canBind = false
+                signalFatal = false
+                yield* cancelRetry
+                // Only tear down and cancel pending pairing codes on a true -> false transition so unrelated
+                // config edits never wipe HTTP pairing codes for servers where `devices` was already off.
+                if (wasEnabled) {
+                  wasEnabled = false
+                  yield* pairing.cancelAll("cancelled")
+                  streamTracker.revokeMatching(DeviceStreamTracker.isDevicePrincipal)
+                  if (browserTunnel) {
+                    yield* browserTunnel.revokeMatching(
+                      (id) => id !== undefined && DeviceStreamTracker.isDevicePrincipal(id),
+                    )
+                  }
+                  yield* unbindEndpoint("shutdown")
+                }
+                return
+              }
+              wasEnabled = true
+              if (onConfigEnabled) yield* onConfigEnabled()
+            }).pipe(Effect.ignore),
+          ),
+          Effect.forkScoped,
+        )
+
         const attach = Effect.fn("DeviceP2p.attach")(function* (options: AttachOptions) {
           const testing = yield* P2p.Testing
           const scope = yield* Scope.Scope
-          const runPromise = Effect.runPromiseWith(yield* Effect.context<never>())
+          attachScope = scope
+          const attachContext = yield* Effect.context<never>()
+          const runPromise = Effect.runPromiseWith(attachContext)
+          const runFork = Effect.runForkWith(attachContext)
+
+          const hasPairedP2pDevices = Effect.gen(function* () {
+            const pairedMachines = yield* machines.list().pipe(Effect.orElseSucceed(() => []))
+            if (pairedMachines.length > 0) return true
+            const pairedDevices = yield* devices.list().pipe(Effect.orElseSucceed(() => []))
+            return pairedDevices.some(
+              (device) => device.hasClientKey === true || device.capability === "worker",
+            )
+          })
+
+          let bindSerialized: Effect.Effect<void> = Effect.void
+
+          const scheduleRetry = (recoverFatal = false) =>
+            Effect.gen(function* () {
+              if (!canBind || handle || (!recoverFatal && signalFatal) || retryFiber !== undefined) return
+              if (currentRelays().length === 0) return
+              if (!(yield* enabled)) return
+              if ((yield* policyDenied) !== undefined) return
+              if (!(yield* hasPairedP2pDevices)) return
+              const delayMs = Math.min(BIND_RETRY_INITIAL_MS * 2 ** retryAttempt, BIND_RETRY_MAX_MS)
+              retryAttempt += 1
+              retryFiber = yield* Effect.sleep(`${delayMs} millis`).pipe(
+                Effect.andThen(
+                  Effect.sync(() => {
+                    retryFiber = undefined
+                    if (recoverFatal) signalFatal = false
+                  }),
+                ),
+                Effect.andThen(Effect.suspend(() => bindSerialized)),
+                Effect.forkIn(scope),
+              )
+            })
 
           const bindIfAllowed = Effect.gen(function* () {
             if (handle) return
             if (!(yield* enabled)) return
             if ((yield* policyDenied) !== undefined) return
+
+            configuredRelays = yield* relaysConfig
+            if (configuredRelays !== undefined && configuredRelays.length === 0) return
 
             const binding = yield* Effect.promise(() => testing.load())
             if (!binding) {
@@ -383,10 +470,11 @@ export namespace DeviceP2p {
               return
             }
 
-            configuredRelays = yield* relaysConfig
-
             const table = new binding.pair.TokenPairTable(ServerPairing.MAX_ACTIVE_CODES)
             pairTable = table
+            let attemptHandle: P2p.EndpointHandle | undefined
+            let attemptFatal = false
+            let attemptRetryable = false
 
             const p2pServices = Context.empty().pipe(
               Context.add(Identity.Service, identity),
@@ -396,36 +484,37 @@ export namespace DeviceP2p {
 
             const bound = yield* P2p.listen({
               relays: configuredRelays,
-              isEnabled: () => Effect.runPromise(enabled),
-              isPolicyAllowed: () => Effect.runPromise(policyDenied.pipe(Effect.map((m) => m === undefined))),
+              isEnabled: () => runPromise(enabled),
+              isPolicyAllowed: () => runPromise(policyDenied.pipe(Effect.map((m) => m === undefined))),
               isServerReady: options.isServerReady,
               pairTable: table,
               emitConnection: options.emitConnection,
-              lookupDevice: async (peerKey) => {
-                const client = await Effect.runPromise(devices.lookupByKey(peerKey))
-                if (client) {
-                  return {
-                    id: client.id,
-                    role: client.role,
-                    key: client.key ?? Devices.encodePublicKey(peerKey),
-                    name: client.name,
-                    platform: client.platform,
-                  }
+              onSignalError: (err) => {
+                if (!FATAL_SIGNAL_ERRORS.has(err.code)) {
+                  runFork(Effect.logWarning("blood-p2p relay signaling error", { code: err.code, message: err.message }))
+                  return
                 }
-                const workerId = await Effect.runPromise(
-                  machines.identify(peerKey).pipe(Effect.orElseSucceed(() => undefined)),
+                attemptFatal = true
+                const retryable = err.code === "duplicate_login"
+                attemptRetryable = retryable
+                if (attemptHandle !== undefined && handle !== attemptHandle) return
+                signalFatal = true
+                if (retryable && boundAt > 0 && Date.now() - boundAt >= BIND_RETRY_MAX_MS) {
+                  retryAttempt = 0
+                }
+                const message = retryable
+                  ? "blood-p2p relay evicted this server (duplicate_login): another process connected with the same home identity; backing off before reconnecting"
+                  : "blood-p2p relay disconnected fatally; P2P is disconnected"
+                runFork(
+                  Effect.logError(message, { code: err.code, detail: err.message }).pipe(
+                    Effect.andThen(retryable ? stopRetryFiber : cancelRetry),
+                    Effect.andThen(attemptHandle ? unbindEndpoint("shutdown", attemptHandle) : Effect.void),
+                    Effect.andThen(retryable && attemptHandle ? scheduleRetry(true) : Effect.void),
+                    Effect.ignore,
+                  ),
                 )
-                if (workerId) {
-                  return {
-                    id: workerId,
-                    role: "worker",
-                    key: Devices.encodePublicKey(peerKey),
-                    name: workerId,
-                    platform: null,
-                  }
-                }
-                return undefined
               },
+              lookupDevice: (peerId) => Effect.runPromise(devices.lookupByPeerId(peerId)),
               onEnroll: async ({ pairId, req }) => {
                 const entry = await runPromise(pairing.findByPairId(pairId))
                 if (!entry) return { ok: false, reason: CloseReason.Aborted }
@@ -460,7 +549,7 @@ export namespace DeviceP2p {
                 const enrolled = await runPromise(
                   devices
                     .enrollP2pDevice({
-                      key: req.ed25519Pub,
+                      key: req.devicePub,
                       role: req.role,
                       name: req.name,
                       platform: req.platform,
@@ -512,6 +601,7 @@ export namespace DeviceP2p {
                 return {
                   ok: true,
                   resp: {
+                    serverSigAlg: SigAlg.Ed25519,
                     serverPub: currentHandle.publicKey,
                     deviceId: res.id,
                     assignedName: res.assignedName,
@@ -530,7 +620,7 @@ export namespace DeviceP2p {
                         {
                           id: res.id,
                           name: res.assignedName,
-                          capabilities: res.role === "worker" ? ["worker"] : ["client"],
+                          capability: res.role === "worker" ? "worker" : "client",
                         },
                         claimId,
                       ),
@@ -543,7 +633,7 @@ export namespace DeviceP2p {
                   },
                   rollback: async () => {
                     await rollbackEnrollment()
-                    await closeInvitation("cancelled")
+                    await runPromise(pairing.rollbackP2p(entry.id, "cancelled"))
                   },
                 }
               },
@@ -564,12 +654,14 @@ export namespace DeviceP2p {
                 // Ignore cleanup failure.
               }
               if (pairTable === table) pairTable = undefined
+              if (!attemptFatal || attemptRetryable) yield* scheduleRetry(attemptRetryable)
               return
             }
 
-            // Re-check after async bind so a concurrent disable/deny cannot leave an orphan endpoint.
+            // Re-check after async bind so a concurrent disable/deny/eviction cannot leave an orphan endpoint.
             const deniedAfterBind = (yield* policyDenied) !== undefined
-            if (deniedAfterBind || !(yield* enabled)) {
+            const enabledAfterBind = yield* enabled
+            if (attemptFatal || deniedAfterBind || !enabledAfterBind) {
               try {
                 table.wipe()
               } catch {
@@ -577,99 +669,121 @@ export namespace DeviceP2p {
               }
               if (pairTable === table) pairTable = undefined
               yield* deniedAfterBind ? bound.onPolicyDeny() : bound.shutdown()
+              if (attemptRetryable && !deniedAfterBind && enabledAfterBind) yield* scheduleRetry(true)
               return
             }
 
+            attemptHandle = bound
             handle = bound
+            boundAt = Date.now()
+            signalFatal = false
+            yield* stopRetryFiber
           })
 
-          const bindSerialized = bindLock.withPermits(1)(bindIfAllowed)
+          bindSerialized = bindLock.withPermits(1)(bindIfAllowed)
           ensureBound = bindSerialized
-
-          const hasPairedP2pDevices = Effect.gen(function* () {
-            const pairedMachines = yield* machines.list().pipe(Effect.orElseSucceed(() => []))
-            if (pairedMachines.length > 0) return true
-            const pairedDevices = yield* devices.list().pipe(Effect.orElseSucceed(() => []))
-            return pairedDevices.some((device) => !device.legacy)
-          })
 
           // Check the `devices` flag before calling `testing.load()` so compiled builds do not extract
           // the native blood-p2p shared library when `devices` is disabled.
           canBind = false
+          signalFatal = false
           const isOn = yield* enabled
+          wasEnabled = isOn
           if (isOn) {
             const initialBinding = yield* Effect.promise(() => testing.load())
             canBind = initialBinding !== undefined
             if (canBind) {
               configuredRelays = yield* relaysConfig
-              // Bind eagerly only when this server already has paired P2P workers/clients; otherwise bind lazily
-              // on the first pairing code so unused servers don't create state files or hold idle relay sockets.
-              if (yield* hasPairedP2pDevices) {
-                yield* bindSerialized
+              // Bind eagerly (in the background so an offline relay never stalls startup) only when this server
+              // already has paired P2P workers/clients; otherwise bind lazily on the first pairing code.
+              if (currentRelays().length > 0 && (yield* hasPairedP2pDevices)) {
+                yield* Effect.forkIn(bindSerialized, scope)
               }
             }
           }
 
-          // Watch live config changes for managed policy (`experimental.server.pair: deny`),
-          // enabling `devices` after startup, and relay updates.
-          yield* bus.subscribe(ConfigEvent.Updated).pipe(
-            Stream.runForEach(() =>
-              Effect.gen(function* () {
-                const denied = yield* policyDenied
-                if (denied !== undefined) {
-                  canBind = false
-                  yield* pairing.cancelAll("policy")
-                  streamTracker.revokeAllPaired()
-                  if (browserTunnel) {
-                    yield* browserTunnel.revokeMatching(
-                      (id) => id !== undefined && id !== ServerAuth.PASSWORD_PRINCIPAL_ID,
-                    )
-                  }
-                  yield* unbindEndpoint("policy")
-                  return
-                }
-                const nowEnabled = yield* enabled
-                if (!nowEnabled) {
-                  canBind = false
-                  yield* pairing.cancelAll("cancelled")
-                  streamTracker.revokeMatching(DeviceStreamTracker.isDevicePrincipal)
-                  if (browserTunnel) {
-                    yield* browserTunnel.revokeMatching(
-                      (id) => id !== undefined && DeviceStreamTracker.isDevicePrincipal(id),
-                    )
-                  }
-                  yield* unbindEndpoint("shutdown")
-                  return
-                }
-                const nextRelays = yield* relaysConfig
-                configuredRelays = nextRelays
-                const available = handle !== undefined || (yield* Effect.promise(() => testing.load())) !== undefined
-                canBind = available
-                if (handle) {
-                  yield* handle.updateRelays(nextRelays ?? [DEFAULT_RELAY_URL])
-                }
-                if (!handle && canBind && (yield* hasPairedP2pDevices)) {
-                  yield* bindSerialized
-                }
-              }).pipe(Effect.ignore),
-            ),
-            Effect.forkIn(scope),
+          const handleConfigEnabled = () =>
+            Effect.gen(function* () {
+              const prevEffectiveRelays = effectiveRelays()
+              const nextRelays = yield* relaysConfig
+              const nextEffectiveRelays = nextRelays ?? [DEFAULT_RELAY_URL]
+              const relaysChanged = !relaysEqual(prevEffectiveRelays, nextEffectiveRelays)
+              configuredRelays = nextRelays
+              if (nextEffectiveRelays.length === 0) {
+                yield* cancelRetry
+              }
+              const available = handle !== undefined || (yield* Effect.promise(() => testing.load())) !== undefined
+              canBind = available
+              if (relaysChanged) {
+                signalFatal = false
+              }
+              if (handle && relaysChanged) {
+                yield* handle.updateRelays(nextEffectiveRelays)
+              }
+              if (!handle && canBind && !signalFatal && nextEffectiveRelays.length > 0 && (yield* hasPairedP2pDevices)) {
+                yield* bindSerialized
+              }
+            })
+          onConfigEnabled = handleConfigEnabled
+          yield* Scope.addFinalizer(
+            scope,
+            Effect.sync(() => {
+              if (onConfigEnabled === handleConfigEnabled) onConfigEnabled = undefined
+            }),
           )
+        })
+
+        const recoverAndBind = Effect.suspend(() => {
+          if ((!handle || signalFatal) && ensureBound && currentRelays().length > 0) {
+            return Effect.gen(function* () {
+              if (signalFatal && handle) {
+                yield* unbindEndpoint("shutdown", handle)
+              }
+              signalFatal = false
+              if (ensureBound) yield* ensureBound
+            })
+          }
+          return Effect.void
         })
 
         const registerPairing = Effect.fn("DeviceP2p.registerPairing")(function* (input: {
           readonly id: string
           readonly code: string
+          readonly workerOnly?: boolean
         }) {
-          if (!handle && ensureBound) {
-            yield* ensureBound
+          if (currentRelays().length === 0) return false
+          if ((!handle || signalFatal) && ensureBound) {
+            if (input.workerOnly || !attachScope) {
+              yield* recoverAndBind
+            } else {
+              // Keep HTTP pairing snappy when the relay is unreachable without interrupting the background bind.
+              const fiber = yield* Effect.forkIn(recoverAndBind, attachScope)
+              yield* Fiber.await(fiber).pipe(Effect.timeoutOption(`${PAIR_BIND_WAIT_MS} millis`))
+            }
           }
           const current = handle
           const table = pairTable
-          if (!current || !table) return
+          if (!current || !table) return false
 
-          const lookupKey = yield* Effect.promise(() => current.binding.pair.deriveTokenLookupKey(input.code))
-          const inserted = yield* Effect.promise(() => table.insert(lookupKey))
+          const lookupKey = yield* Effect.tryPromise(() => current.binding.pair.deriveTokenLookupKey(input.code)).pipe(
+            Effect.catch((cause) =>
+              Effect.logWarning("failed to derive P2P pairing lookup key", { cause }).pipe(Effect.as(undefined)),
+            ),
+          )
+          if (!lookupKey) return false
+          const inserted = yield* Effect.tryPromise(() => table.insert(lookupKey)).pipe(
+            Effect.catch((cause) =>
+              Effect.logWarning("failed to insert P2P pairing token", { cause }).pipe(Effect.as(undefined)),
+            ),
+          )
+          if (!inserted) {
+            try {
+              lookupKey.wipe()
+            } catch {
+              // Ignore wipe errors.
+            }
+            return false
+          }
           const pairId = inserted.id
 
           const attached =
@@ -692,23 +806,27 @@ export namespace DeviceP2p {
             } catch {
               // Ignore wipe errors.
             }
-            return
+            return false
           }
 
           const openSeed = new Uint8Array(lookupKey.lookupSeed)
-          yield* current.pairPublish(openSeed, 1, "open", 300, { timeoutMs: PAIR_PUBLISH_TIMEOUT_MS }).pipe(
-            Effect.timeout(`${PAIR_PUBLISH_TIMEOUT_MS} millis`),
-            Effect.ensuring(Effect.sync(() => openSeed.fill(0))),
-            Effect.ignore,
-          )
+          const published = yield* current
+            .pairPublish(openSeed, 1, "open", 300, { timeoutMs: PAIR_PUBLISH_TIMEOUT_MS })
+            .pipe(
+              Effect.timeoutOption(`${PAIR_PUBLISH_TIMEOUT_MS} millis`),
+              Effect.map(Option.getOrUndefined),
+              Effect.ensuring(Effect.sync(() => openSeed.fill(0))),
+              Effect.orElseSucceed(() => undefined),
+            )
+          return published !== undefined
         })
 
         return Service.of({
-          isAvailable: () => handle !== undefined || canBind,
-          isBound: () => handle !== undefined,
+          isAvailable: () => !signalFatal && (handle !== undefined || canBind),
+          isBound: () => !signalFatal && handle !== undefined,
           relays: currentRelays,
           activeConnections: (deviceId) => handle?.activeConnections(deviceId) ?? 0,
-          ensureBound: () => (!handle && ensureBound ? ensureBound : Effect.void),
+          ensureBound: () => recoverAndBind,
           revokeDevice: (deviceId) => (handle ? handle.revokeDevice(deviceId) : Effect.void),
           registerPairing,
           attach,
@@ -733,17 +851,20 @@ export namespace DeviceP2p {
   })
 }
 
-/** Issues a pairing invitation and, when P2P is available, registers it in `TokenPairTable` and waits (bounded) for relay publish. */
+/** Issues a pairing invitation and, when P2P relays are configured, registers it in `TokenPairTable` and waits (bounded) for relay publish. */
 export const issuePairing = Effect.fn("DeviceHandler.issuePairing")(function* (
   pairing: ServerPairing.Interface,
   p2p: DeviceP2p.Interface,
   options?: { readonly workerOnly?: boolean; readonly workerName?: string },
 ) {
   const issued = yield* pairing.issueToken(options)
-  if (p2p.isAvailable()) {
-    yield* p2p.registerPairing({ id: issued.id, code: issued.code })
-  }
-  return issued
+  // Check `relays()` rather than `isAvailable()` so `device_relays: []` / `!canBind` never bind, while a
+  // previously evicted (`duplicate_login`) endpoint can still recover inside `registerPairing`.
+  const p2pPublished =
+    p2p.relays().length > 0
+      ? yield* p2p.registerPairing({ id: issued.id, code: issued.code, workerOnly: options?.workerOnly })
+      : false
+  return { ...issued, p2pPublished }
 })
 
 /**
@@ -772,19 +893,6 @@ export const makeDevice = Effect.gen(function* () {
     if (message !== undefined) return yield* new ForbiddenError({ message })
   })
 
-  const requirePairedClientPrincipal = Effect.fnUntraced(function* (
-    request: HttpServerRequest.HttpServerRequest,
-  ) {
-    yield* requireEnabled
-    yield* requireAllowed
-    const principal = yield* resolvePrincipal(request, auth, devices)
-    if (principal?.kind === "p2p_client" || principal?.kind === "client_token") {
-      return principal
-    }
-    return yield* new ForbiddenError({
-      message: "Worker self-registration requires a paired client device (P2P client or ocdev_ device token).",
-    })
-  })
 
   const offline = (device: string, error?: NotSent) =>
     new ServiceUnavailableError({
@@ -910,50 +1018,54 @@ export const makeDevice = Effect.gen(function* () {
       const unified = yield* devices.list({ currentDeviceId })
 
       const data: Device.Info[] = unified.map((item) => {
-        const isWorkerOnly = !item.legacy && !item.capabilities.includes("client") && item.capabilities.includes("worker")
-        const workerTargetId = isWorkerOnly ? item.id : (item.workerId ?? undefined)
-        const worker = workerTargetId !== undefined ? workerById.get(workerTargetId) : undefined
+        const pairedAt = item.pairedAt > 0 ? item.pairedAt : null
+        const lastSeen = item.lastSeen > 0 ? item.lastSeen : null
+        const current = item.current === true
 
-        let status: Device.Status
-        if (item.legacy) {
-          const trackedActive =
-            streamTracker.activeCount(item.id) > 0 ||
-            (item.tokenHash !== undefined && streamTracker.activeCount(item.tokenHash) > 0)
-          status =
-            trackedActive || item.current === true ? { type: "online", connection: { type: "http" } } : { type: "offline" }
-        } else if (isWorkerOnly) {
-          status = worker ? toDeviceStatus(worker.status) : { type: "offline" }
-        } else {
-          const p2pActive = p2p.activeConnections(item.id) > 0
-          const trackedActive = streamTracker.activeCount(item.id) > 0
-          if (worker?.status.type === "online") {
-            status = toDeviceStatus(worker.status)
-          } else if (p2pActive) {
-            status = { type: "online", connection: { type: "p2p" } }
-          } else if (trackedActive || item.current === true) {
-            status = { type: "online", connection: { type: item.hasClientKey ? "p2p" : "http" } }
-          } else if (worker?.status.type === "incompatible") {
-            status = worker.status
-          } else {
-            status = { type: "offline" }
+        if (item.capability === "worker") {
+          const worker = item.workerName !== undefined ? workerById.get(item.workerName) : undefined
+          const status: Device.Status = worker ? toDeviceStatus(worker.status) : { type: "offline" }
+          const platform =
+            item.platform ?? (worker?.status.type === "online" ? `${worker.status.os}/${worker.status.arch}` : null)
+          const runningProcesses =
+            item.workerName !== undefined ? machines.runningProcesses(Environment.ID.make(item.workerName)) : undefined
+          return {
+            id: item.id,
+            name: item.name,
+            ...(item.workerName !== undefined ? { workerName: item.workerName } : {}),
+            capability: "worker",
+            platform,
+            pairedAt,
+            lastSeen,
+            current,
+            ...(runningProcesses !== undefined && runningProcesses > 0 ? { runningProcesses } : {}),
+            status,
           }
         }
 
-        const platform =
-          item.platform ?? (worker?.status.type === "online" ? `${worker.status.os}/${worker.status.arch}` : null)
-        const runningProcesses =
-          workerTargetId !== undefined ? machines.runningProcesses(Environment.ID.make(workerTargetId)) : undefined
+        const status: Device.Status = item.legacy
+          ? streamTracker.activeCount(item.id) > 0 ||
+            (item.tokenHash !== undefined && streamTracker.activeCount(item.tokenHash) > 0) ||
+            current
+            ? { type: "online", connection: { type: "http" } }
+            : { type: "offline" }
+          : p2p.activeConnections(item.id) > 0
+            ? { type: "online", connection: { type: "p2p" } }
+            : streamTracker.activeCount(item.id) > 0 ||
+                (item.tokenHash !== undefined && streamTracker.activeCount(item.tokenHash) > 0) ||
+                current
+              ? { type: "online", connection: { type: "http" } }
+              : { type: "offline" }
 
         return {
           id: item.id,
           name: item.name,
-          capabilities: [...item.capabilities],
+          capability: "client",
           ...(item.legacy ? { legacy: true } : {}),
-          platform,
-          pairedAt: item.pairedAt > 0 ? item.pairedAt : null,
-          lastSeen: item.lastSeen > 0 ? item.lastSeen : null,
-          current: item.current === true,
-          ...(runningProcesses !== undefined && runningProcesses > 0 ? { runningProcesses } : {}),
+          platform: item.platform,
+          pairedAt,
+          lastSeen,
+          current,
           status,
         }
       })
@@ -988,13 +1100,34 @@ export const makeDevice = Effect.gen(function* () {
             resource: payload.name,
           })
         }
+        if (yield* pairing.hasActiveWorkerName(payload.name)) {
+          return yield* new ConflictError({
+            message: `Device ${JSON.stringify(payload.name)} already has a pending pairing invitation.`,
+            resource: payload.name,
+          })
+        }
       }
 
+      const serverPub = yield* identity.publicKey().pipe(
+        Effect.map((bytes) => Buffer.from(bytes).toString("hex")),
+        Effect.orElseSucceed(() => undefined),
+      )
+      const workerOnly = payload.workerOnly ?? payload.name !== undefined
+      // Keep the invitation even when relay publish fails so direct `opencode-link join --server <url> <code>`
+      // still works during a relay outage; callers inspect `p2pPublished` instead of getting a 503.
       const issued = yield* issuePairing(pairing, p2p, {
         ...(payload.name !== undefined ? { workerName: payload.name } : {}),
-        ...(payload.workerOnly !== undefined ? { workerOnly: payload.workerOnly } : {}),
+        workerOnly,
       })
-      return { data: { id: issued.id, code: issued.code, expires: issued.expires } }
+      return {
+        data: {
+          id: issued.id,
+          code: issued.code,
+          expires: issued.expires,
+          ...(serverPub !== undefined ? { serverPub } : {}),
+          p2pPublished: issued.p2pPublished,
+        },
+      }
     }),
 
     registerSelfKey: Effect.fn("DeviceHandler.registerSelfKey")(function* (
@@ -1016,7 +1149,7 @@ export const makeDevice = Effect.gen(function* () {
         })
       }
 
-      if (!p2p.isAvailable()) {
+      if (p2p.relays().length === 0) {
         return yield* new ServiceUnavailableError({
           message: "P2P is unavailable on this server.",
           service: "p2p",
@@ -1033,13 +1166,22 @@ export const makeDevice = Effect.gen(function* () {
       const keyBytes = new Uint8Array(Buffer.from(payload.key, "hex"))
 
       let id: string
-      if (principal?.kind === "client_token" || principal?.kind === "p2p_client") {
+      if (
+        principal?.kind === "client_token" ||
+        principal?.kind === "p2p_client" ||
+        principal?.kind === "legacy_session"
+      ) {
+        const deviceId =
+          principal.kind === "legacy_session"
+            ? (yield* devices.recordLegacyToken(principal.tokenHash, request.headers["user-agent"])).id
+            : principal.deviceId
         const bound = yield* devices
           .bindClientKey({
-            deviceId: principal.deviceId,
+            deviceId,
             key: keyBytes,
             name: payload.name,
             platform: payload.platform,
+            allowRotate: principal.kind !== "p2p_client",
           })
           .pipe(
             Effect.catchTags({
@@ -1050,6 +1192,9 @@ export const makeDevice = Effect.gen(function* () {
                 Effect.fail(new ConflictError({ message: err.message, resource: err.existingId })),
             }),
           )
+        if (bound.replacedKey !== null) {
+          yield* p2p.revokeDevice(bound.id)
+        }
         id = bound.id
       } else {
         const enrolled = yield* devices
@@ -1077,90 +1222,28 @@ export const makeDevice = Effect.gen(function* () {
         id = enrolled.id
       }
 
-      const serverPub = Buffer.from(
-        yield* identity.publicKey().pipe(
-          Effect.mapError(
-            (err) =>
-              new ServiceUnavailableError({
-                message: err.message,
-                service: "identity",
-              }),
-          ),
+      const serverPubBytes = yield* identity.publicKey().pipe(
+        Effect.mapError(
+          (err) =>
+            new ServiceUnavailableError({
+              message: err.message,
+              service: "identity",
+            }),
         ),
-      ).toString("hex")
+      )
+      const serverPub = Buffer.from(serverPubBytes).toString("hex")
+      const serverPeerId = Buffer.from(Identity.peerId(serverPubBytes)).toString("hex")
 
       return {
         data: {
           id,
           serverPub,
+          serverPeerId,
           relays: [...p2p.relays()],
         },
       }
     }),
 
-    registerSelfWorker: Effect.fn("DeviceHandler.registerSelfWorker")(function* (
-      payload: Device.RegisterSelfWorkerPayload,
-      request: HttpServerRequest.HttpServerRequest,
-    ) {
-      const principal = yield* requirePairedClientPrincipal(request)
-      const keyBytes = new Uint8Array(Buffer.from(payload.key, "hex"))
-
-      const linked = yield* devices
-        .linkWorker({
-          deviceId: principal.deviceId,
-          key: keyBytes,
-          name: payload.name,
-          platform: payload.platform,
-        })
-        .pipe(
-          Effect.catchTags({
-            "Devices.InvalidKey": (err) =>
-              Effect.fail(new InvalidRequestError({ message: err.message, kind: "invalid_key", field: "key" })),
-            "Devices.ClientNotFound": (err) => Effect.fail(new ForbiddenError({ message: err.message })),
-            "Devices.KeyAlreadyPaired": (err) =>
-              Effect.fail(new ConflictError({ message: err.message, resource: err.existingId })),
-          }),
-        )
-
-      if (linked.replacedWorkerId !== null) {
-        yield* p2p.revokeDevice(linked.replacedWorkerId)
-      }
-
-      if (p2p.isAvailable()) {
-        yield* p2p.ensureBound()
-      }
-
-      const serverPub = Buffer.from(
-        yield* identity.publicKey().pipe(
-          Effect.mapError(
-            (err) =>
-              new ServiceUnavailableError({
-                message: err.message,
-                service: "identity",
-              }),
-          ),
-        ),
-      ).toString("hex")
-
-      return {
-        data: {
-          id: linked.id,
-          workerId: linked.workerId,
-          serverPub,
-          relays: [...p2p.relays()],
-        },
-      }
-    }),
-
-    removeSelfWorker: Effect.fn("DeviceHandler.removeSelfWorker")(function* (
-      request: HttpServerRequest.HttpServerRequest,
-    ) {
-      const principal = yield* requirePairedClientPrincipal(request)
-      yield* devices
-        .unlinkWorker(principal.deviceId)
-        .pipe(Effect.catchTag("Devices.ClientNotFound", (err) => Effect.fail(new ForbiddenError({ message: err.message }))))
-      return HttpApiSchema.NoContent.make()
-    }),
 
     pairCancel: Effect.fn("DeviceHandler.pairCancel")(function* (id: string) {
       yield* requireEnabled
@@ -1177,15 +1260,21 @@ export const makeDevice = Effect.gen(function* () {
       if (st === undefined) {
         return yield* new PairingNotFoundError({ id, message: `Unknown pairing invitation ${JSON.stringify(id)}.` })
       }
-      const deviceSummary: Device.Summary | undefined =
-        st.state === "paired" && st.device
-          ? {
-              id: st.device.id,
-              name: st.device.name ?? null,
-              capabilities: [...st.device.capabilities],
-              platform: devices.getClient(st.device.id)?.platform ?? null,
-            }
-          : undefined
+      let deviceSummary: Device.Summary | undefined
+      if (st.state === "paired" && st.device) {
+        const paired = st.device
+        const client = yield* devices.getClient(paired.id)
+        const listed =
+          client === undefined
+            ? (yield* devices.list()).find((item) => item.id === paired.id || item.workerName === paired.id)
+            : undefined
+        deviceSummary = {
+          id: client?.id ?? listed?.id ?? paired.id,
+          name: paired.name ?? null,
+          capability: paired.capability,
+          platform: client?.platform ?? listed?.platform ?? null,
+        }
+      }
       return {
         data: {
           id,
@@ -1221,7 +1310,7 @@ export const makeDevice = Effect.gen(function* () {
       if (ServerAuth.required(auth)) {
         if (ticket) {
           const decoded = resolveFileTicket(request, ticket, text, auth)
-          if (!decoded || isPrincipalRevoked(decoded.principalId, devices)) {
+          if (!decoded || (yield* isPrincipalRevoked(decoded.principalId, devices))) {
             return yield* new UnauthorizedError({ message: "File ticket is invalid, expired or for another path" })
           }
           if (decoded.principalId !== ServerAuth.PASSWORD_PRINCIPAL_ID) {

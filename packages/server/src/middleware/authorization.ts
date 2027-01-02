@@ -3,10 +3,11 @@ import { Devices } from "@opencode/core/device"
 import { P2p } from "@opencode/core/machine/p2p"
 import { UnauthorizedError } from "@opencode/protocol/errors"
 import {
+  DEVICE_DIRECT_PATH,
   DEVICE_FILE_READ_PATH,
   DEVICE_FILE_TICKET_QUERY,
-  DEVICE_LINK_PATH,
-  isWebSocketUpgrade,
+  hasDeviceDirectUpgrade,
+  PAIR_JOIN_PATH,
 } from "@opencode/protocol/groups/device"
 import { BROWSER_TUNNEL_PATH, hasBrowserTunnelUpgrade } from "@opencode/protocol/groups/experimental/browser-tunnel"
 import { MCP_CLIENT_PATH } from "@opencode/protocol/groups/mcp"
@@ -19,6 +20,7 @@ import { Base64 } from "effect/encoding"
 import { HttpEffect, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { ServerAuth } from "../auth"
 import { DevicesFlag } from "../handlers/device"
+import { DeviceStreamTracker } from "../stream-tracker"
 
 export { Authorization } from "@opencode/protocol/middleware/authorization"
 
@@ -79,13 +81,37 @@ export function p2pPrincipalFromRequest(
   return P2p.httpPrincipals.get(incoming.socket)
 }
 
-/** Whether a principal ID encoded into a file ticket has been revoked or removed from the device registry. */
-export function isPrincipalRevoked(principalId: string, devices?: Devices.Interface): boolean {
-  if (principalId === ServerAuth.PASSWORD_PRINCIPAL_ID) return false
-  if (!devices) return false
-  if (principalId.startsWith("dev_")) return devices.getClient(principalId) === undefined
+/** Whether a principal ID encoded into a ticket has been revoked or removed from the device registry. */
+export function isPrincipalRevoked(principalId: string, devices?: Devices.Interface): Effect.Effect<boolean> {
+  if (principalId === ServerAuth.PASSWORD_PRINCIPAL_ID || !devices) return Effect.succeed(false)
+  // Upgraded legacy devices keep their `old_*` row ID when authenticating as `p2p_client`;
+  // legacy HTTP sessions use their 64-char hex `tokenHash` instead.
+  if (principalId.startsWith("dev_") || principalId.startsWith("old_")) {
+    return Effect.map(devices.getClient(principalId), (client) => client === undefined)
+  }
   return devices.isLegacyTokenRevoked(principalId)
 }
+
+/**
+ * Validates the principal bound to a consumed upgrade ticket against revocation, `RemoteAccess` policy, and the
+ * `devices` flag. Returns an HTTP rejection status (`401` or `403`), or `undefined` when allowed.
+ */
+export const validateTicketPrincipal = Effect.fnUntraced(function* (
+  principalId: string | undefined,
+  options: {
+    readonly auth: ServerAuth.Info
+    readonly devices: Devices.Interface | undefined
+    readonly policyDenied: Effect.Effect<string | undefined>
+    readonly devicesEnabled: Effect.Effect<boolean>
+  },
+) {
+  if (ServerAuth.required(options.auth) && principalId === undefined) return 401 as const
+  if (principalId === undefined || principalId === ServerAuth.PASSWORD_PRINCIPAL_ID) return undefined
+  if (yield* isPrincipalRevoked(principalId, options.devices)) return 401 as const
+  if ((yield* options.policyDenied) !== undefined) return 403 as const
+  if (DeviceStreamTracker.isDevicePrincipal(principalId) && !(yield* options.devicesEnabled)) return 403 as const
+  return undefined
+})
 
 /**
  * Classifies a request's Basic / `auth_token` credential without consulting `Devices`:
@@ -215,7 +241,7 @@ export function resolvePrincipal(
     const p2p = p2pPrincipalFromRequest(request)
     if (p2p !== undefined) {
       if (devicesAllowed && !(yield* devicesAllowed)) return undefined
-      if (!devices || !devices.ready()) return store(undefined)
+      if (!devices) return store(undefined)
       const live = yield* devices.lookupByKey(p2p.key)
       if (!live || live.id !== p2p.id) return store(undefined)
       return store({ kind: "p2p_client", deviceId: live.id, key: p2p.key })
@@ -231,7 +257,7 @@ export function resolvePrincipal(
 
     if (secret.startsWith("ocdev_")) {
       if (devicesAllowed && !(yield* devicesAllowed)) return undefined
-      if (!devices || !devices.ready()) return store(undefined)
+      if (!devices) return store(undefined)
       const client = yield* devices.verifyClientToken(secret)
       if (!client) return store(undefined)
       return store({
@@ -244,7 +270,7 @@ export function resolvePrincipal(
     if (ServerAuth.verifySession(secret, config)) {
       const tokenHash = ServerAuth.hashToken(secret)
       if (devices) {
-        if (!devices.ready() || devices.isLegacyTokenRevoked(tokenHash)) return store(undefined)
+        if (yield* devices.isLegacyTokenRevoked(tokenHash)) return store(undefined)
         yield* devices.recordLegacyToken(tokenHash, request.headers["user-agent"])
       }
       return store({ kind: "legacy_session", tokenHash })
@@ -289,12 +315,6 @@ export const authorizationLayer = Layer.effect(
           route.route.path === PAIRING_CONNECT_PATH
         )
           return yield* effect
-        // A machine's link takes no server password: a worker holding it could call the whole API. Only a WebSocket
-        // upgrade to the route Effect selected passes here, and that is safe because the socket carries nothing until
-        // the link's own handshake has proved a paired key or a valid join secret, as an SSH port does. Any other
-        // request to the route is checked like the rest, and with machines off the handler answers the upgrade as an
-        // unknown route.
-        if (route.route.path === DEVICE_LINK_PATH && isWebSocketUpgrade(request)) return yield* effect
         // Media elements cannot send credentials, so a device file read may carry a signed ticket instead.
         // Verify the ticket against the router's parsed path here so authorization and handler see the exact same parameters.
         if (
@@ -305,12 +325,16 @@ export const authorizationLayer = Layer.effect(
           const path = singleSearchParam(params, "path")
           if (ticket !== undefined && path !== undefined) {
             const decoded = resolveFileTicket(request, ticket, path, config)
-            if (decoded !== undefined && !isPrincipalRevoked(decoded.principalId, devices)) return yield* effect
+            if (decoded !== undefined && !(yield* isPrincipalRevoked(decoded.principalId, devices))) return yield* effect
           }
         }
         // Browser stream tunnel upgrades authenticate with a short-lived, single-use connection-bound ticket
         // in the x-opencode-browser-ticket header, consumed atomically by the handler.
         if (route.route.path === BROWSER_TUNNEL_PATH && hasBrowserTunnelUpgrade(request)) return yield* effect
+        // Direct worker pairing validates the single-use pairing code and Ed25519 signature; direct worker
+        // WebSocket upgrades authenticate with a mutual Ed25519 challenge-response or a one-time bulk token.
+        if (request.method === "POST" && route.route.path === PAIR_JOIN_PATH) return yield* effect
+        if (route.route.path === DEVICE_DIRECT_PATH && hasDeviceDirectUpgrade(request)) return yield* effect
         if (yield* authorizedRequest(request, config, devices, devicesFlag?.enabled)) return yield* effect
         if (challengeRequest(request))
           yield* HttpEffect.appendPreResponseHandler((_request, response) =>

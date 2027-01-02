@@ -27,7 +27,13 @@ pub fn add(context: &Context, name: &str) -> error::Result<()> {
         let connected = client(context).await?;
         let input = ExperimentalPairCreateInput { name: Some(name.to_owned()), worker_only: Some(true) };
         let added = connected.client.experimental_pair_create(&input).await?;
-        print(&format!("{}\n", added.code))
+        print(&format!("{}\n", added.code))?;
+        if let Ok(info) = connected.client.server_info().await
+            && let Some(hint) = super::pair::worker_join_hint(&added.code, &info)
+        {
+            eprintln!("{hint}");
+        }
+        Ok(())
     })
     .and_then(|result| result);
     report(result, Some(name))
@@ -66,7 +72,7 @@ async fn device(context: &Context, command: &LinkCommand) -> error::Result<()> {
 async fn remove(client: &Client, id: &str, yes: bool) -> error::Result<()> {
     if !yes {
         let devices = client.experimental_device_list().await?;
-        let target = devices.iter().find(|device| device.id == id);
+        let target = devices.iter().find(|device| device.id == id || device.worker_name.as_deref() == Some(id));
         let warnings = removal_warnings(target);
         if !prompt::is_interactive() {
             for warning in &warnings {
@@ -105,7 +111,7 @@ fn removal_warnings(device: Option<&DeviceInfo>) -> Vec<String> {
     if is_worker(device) && running > 0 {
         warnings.push(format!(
             "Worker {} has {} that will be stopped immediately.",
-            quote(&device.id),
+            quote(device.worker_name.as_deref().unwrap_or(&device.id)),
             plural(running, "running process", "running processes"),
         ));
     }
@@ -113,7 +119,7 @@ fn removal_warnings(device: Option<&DeviceInfo>) -> Vec<String> {
 }
 
 fn is_worker(device: &DeviceInfo) -> bool {
-    device.capabilities.contains(&DeviceCapability::Worker)
+    device.capability == DeviceCapability::Worker
 }
 
 async fn client(context: &Context) -> error::Result<Connected> {
@@ -130,20 +136,22 @@ fn role_label(device: &DeviceInfo) -> &'static str {
     if device.legacy == Some(true) {
         return "older client";
     }
-    let has_client = device.capabilities.contains(&DeviceCapability::Client);
-    let has_worker = device.capabilities.contains(&DeviceCapability::Worker);
-    match (has_client, has_worker) {
-        (true, true) => "client + worker",
-        (false, true) => "worker",
-        _ => "client",
-    }
+    if is_worker(device) { "worker" } else { "client" }
 }
 
-fn display_name(device: &DeviceInfo) -> &str {
-    if let Some(name) = device.name.as_ref().and_then(Option::as_deref).filter(|name| !name.trim().is_empty()) {
-        return name;
+fn display_name(device: &DeviceInfo) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    let name = device.name.as_ref().and_then(Option::as_deref).filter(|name| !name.trim().is_empty());
+    if role_label(device) == "worker" {
+        let worker = device.worker_name.as_deref().map(str::trim).filter(|w| !w.is_empty());
+        if let (Some(worker), Some(name)) = (worker, name)
+            && name.trim() != worker
+        {
+            return Cow::Owned(format!("{name} ({worker})"));
+        }
+        return Cow::Borrowed(worker.or(name).unwrap_or(&device.id));
     }
-    if role_label(device) == "worker" { &device.id } else { "Client" }
+    Cow::Borrowed(name.unwrap_or("Client"))
 }
 
 fn list_text(devices: &[DeviceInfo], now: i64) -> String {
@@ -163,7 +171,7 @@ fn list_text(devices: &[DeviceInfo], now: i64) -> String {
         })
         .collect();
     let id_width = rows.iter().map(|row| js_length(row.0)).max().unwrap_or(0);
-    let name_width = rows.iter().map(|row| js_length(row.1)).max().unwrap_or(0);
+    let name_width = rows.iter().map(|row| js_length(&row.1)).max().unwrap_or(0);
     let role_width = rows.iter().map(|row| js_length(row.2)).max().unwrap_or(0);
     let status_width = rows.iter().map(|row| js_length(&row.3)).max().unwrap_or(0);
     rows.iter()
@@ -229,7 +237,7 @@ fn details(status: &DeviceStatus, platform: Option<&str>) -> Option<String> {
                         p2p.route.as_ref().map(|r| r.path.as_str().to_string()),
                         p2p.route.as_ref().and_then(|r| r.rtt.map(|ms| format!("{}ms", js_round(ms) as i64))),
                     ),
-                    DeviceTransport::Websocket(_) | DeviceTransport::Http(_) => (None, None),
+                    DeviceTransport::Http(_) => (None, None),
                     DeviceTransport::Unknown(_) => return None,
                 };
                 Some(
@@ -308,6 +316,9 @@ fn api_message(api: &ApiError, id: Option<&str>) -> String {
         return format!("No device {}.", quote(id.unwrap_or(&missing.device)));
     }
     if let Ok(conflict) = declared.decode::<ConflictError>() {
+        if !conflict.message.trim().is_empty() {
+            return conflict.message;
+        }
         let target = id.or(conflict.resource.as_deref());
         let label = target.map_or_else(|| "This device".to_string(), |target| format!("Device {}", quote(target)));
         let remove_cmd = target
@@ -334,30 +345,30 @@ mod tests {
         assert_eq!(list_text(&[], now), "No devices paired.");
         let devices = [
             info(json!({
-                "id": "gpu", "capabilities": ["worker"], "platform": "linux/x64", "current": false, "runningProcesses": 2,
+                "id": "dev_g", "workerName": "gpu", "capability": "worker", "platform": "linux/x64", "current": false, "runningProcesses": 2,
                 "status": { "type": "online", "version": "0.3.0",
                     "connection": { "type": "p2p", "route": { "path": "direct", "rtt": 12.4 } } },
             })),
             info(json!({
-                "id": "dev_1", "name": "A’s Mac", "capabilities": ["client"], "current": true,
+                "id": "dev_1", "name": "A’s Mac", "capability": "client", "current": true,
                 "platform": "darwin/arm64", "lastSeen": now - 2 * 3_600_000, "status": { "type": "offline" },
             })),
             info(json!({
-                "id": "old_1", "name": "  ", "capabilities": ["client"], "legacy": true, "current": false,
+                "id": "old_1", "name": "  ", "capability": "client", "legacy": true, "current": false,
                 "lastSeen": now - 20_000, "status": { "type": "offline" },
             })),
             info(json!({
-                "id": "solo", "capabilities": ["worker"], "platform": "linux", "current": false,
+                "id": "dev_s", "workerName": "solo", "capability": "worker", "platform": "linux", "current": false,
                 "status": { "type": "online" },
             })),
         ];
         assert_eq!(
             list_text(&devices, now),
             [
-                "gpu    gpu      worker        online   linux/x64  v0.3.0  p2p direct 12ms  2 running processes",
+                "dev_g  gpu      worker        online   linux/x64  v0.3.0  p2p direct 12ms  2 running processes",
                 "dev_1  A’s Mac  client        offline  darwin/arm64  last seen 2h ago  (current)",
                 "old_1  Client   older client  offline  last seen just now",
-                "solo   solo     worker        online   linux",
+                "dev_s  solo     worker        online   linux",
             ]
             .join("\n")
         );
@@ -369,7 +380,7 @@ mod tests {
     #[test]
     fn removal_warnings_match_typescript() {
         let busy = info(json!({
-            "id": "gpu", "capabilities": ["worker"], "current": true, "runningProcesses": 1,
+            "id": "dev_gpu", "workerName": "gpu", "capability": "worker", "current": true, "runningProcesses": 1,
             "status": { "type": "online" },
         }));
         assert_eq!(
@@ -379,13 +390,13 @@ mod tests {
                 "Worker \"gpu\" has 1 running process that will be stopped immediately.",
             ]
         );
-        let linked = info(json!({
-            "id": "dev_desk", "capabilities": ["client", "worker"],
-            "workerId": "studio", "current": false, "runningProcesses": 2, "status": { "type": "online" },
+        let worker = info(json!({
+            "id": "dev_desk", "workerName": "studio", "capability": "worker",
+            "current": false, "runningProcesses": 2, "status": { "type": "online" },
         }));
         assert_eq!(
-            removal_warnings(Some(&linked)),
-            ["Worker \"dev_desk\" has 2 running processes that will be stopped immediately."]
+            removal_warnings(Some(&worker)),
+            ["Worker \"studio\" has 2 running processes that will be stopped immediately."]
         );
         assert!(removal_warnings(None).is_empty());
     }
@@ -397,10 +408,20 @@ mod tests {
         assert_eq!(message(&policy, None), "Blocked by Policy: denied");
         let disabled = declared(403, json!({ "_tag": "ForbiddenError", "message": "disabled" }));
         assert!(message(&disabled, None).contains("OPENCODE_FLAGS=devices"));
-        let conflict = declared(409, json!({ "_tag": "ConflictError", "resource": "gpu", "message": "paired" }));
+        let pending = declared(
+            409,
+            json!({ "_tag": "ConflictError", "resource": "gpu", "message": "Device \"gpu\" already has a pending pairing invitation." }),
+        );
+        assert_eq!(message(&pending, None), "Device \"gpu\" already has a pending pairing invitation.");
+        let conflict = declared(409, json!({ "_tag": "ConflictError", "resource": "gpu", "message": "" }));
         assert_eq!(
             message(&conflict, None),
             "Device \"gpu\" is already paired. Run `opencode link remove gpu` first, then add it again."
         );
+        let named_worker = info(json!({
+            "id": "dev_studio", "name": "Mac Studio", "workerName": "studio",
+            "capability": "worker", "current": false, "status": { "type": "online" },
+        }));
+        assert_eq!(list_text(&[named_worker], 0), "dev_studio  Mac Studio (studio)  worker  online");
     }
 }

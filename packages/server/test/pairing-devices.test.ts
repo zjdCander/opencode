@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { createHash, createHmac } from "node:crypto"
 import { PassThrough } from "node:stream"
-import { Context, Deferred, Effect, Exit, Layer, Option, Redacted, Scope } from "effect"
+import { Context, Deferred, Effect, Exit, Fiber, Layer, Option, Redacted, Scope } from "effect"
 import { TestClock } from "effect/testing"
 import { ServerAuth } from "@opencode/server/auth"
 import { ServerPairing } from "@opencode/server/pairing"
@@ -95,19 +95,14 @@ describe("ServerPairing legacy compatibility and Devices token lifecycle", () =>
       }),
     ))
 
-  test("issueToken caps active codes at 8 and evicts the oldest with onClose('cancelled')", () =>
+  test("issueToken caps active codes at 8 and evicts the oldest as cancelled", () =>
     runWithPairing(
       Effect.gen(function* () {
         const pairing = yield* ServerPairing.Service
-        const closed: Array<{ id: string; reason: ServerPairing.CloseReason }> = []
         const issued: Array<ServerPairing.IssuedTokenInvitation> = []
 
         for (let i = 0; i < 8; i++) {
-          const inv = yield* pairing.issueToken({
-            onClose: (reason, ctx) => {
-              closed.push({ id: ctx.id, reason })
-            },
-          })
+          const inv = yield* pairing.issueToken()
           expect(inv.id.startsWith("pair_")).toBe(true)
           expect(inv.expires).toBe(300_000)
           expect(inv.expires_in).toBe(300)
@@ -116,12 +111,10 @@ describe("ServerPairing legacy compatibility and Devices token lifecycle", () =>
           issued.push(inv)
         }
         expect(yield* pairing.activeCount()).toBe(8)
-        expect(closed).toEqual([])
 
         // 9th invitation evicts the 1st.
         const ninth = yield* pairing.issueToken()
         expect(yield* pairing.activeCount()).toBe(8)
-        expect(closed).toEqual([{ id: issued[0].id, reason: "cancelled" }])
         expect(yield* pairing.status(issued[0].id)).toEqual({ state: "cancelled" })
         expect(yield* pairing.status(ninth.id)).toEqual({ state: "pending" })
 
@@ -143,17 +136,8 @@ describe("ServerPairing legacy compatibility and Devices token lifecycle", () =>
           expect(yield* pairing.consumeHttp("AAAAAAAAAAAAAAAAAAAAAA")).toEqual({ ok: false })
         }
 
-        const closed: Array<{ id: string; reason: ServerPairing.CloseReason }> = []
-        const a = yield* pairing.issueToken({
-          onClose: (reason, ctx) => {
-            closed.push({ id: ctx.id, reason })
-          },
-        })
-        const b = yield* pairing.issueToken({
-          onClose: (reason, ctx) => {
-            closed.push({ id: ctx.id, reason })
-          },
-        })
+        const a = yield* pairing.issueToken()
+        const b = yield* pairing.issueToken()
 
         // More than 10 wrong guesses must not burn active invitations.
         for (let i = 0; i < 25; i++) {
@@ -163,13 +147,14 @@ describe("ServerPairing legacy compatibility and Devices token lifecycle", () =>
         const flipped = a.code === a.code.toLowerCase() ? a.code.toUpperCase() : a.code.toLowerCase()
         expect(yield* pairing.consumeHttp(flipped)).toEqual({ ok: false })
         expect(yield* pairing.activeCount()).toBe(2)
-        expect(closed).toEqual([])
+        expect(yield* pairing.status(a.id)).toEqual({ state: "pending" })
+        expect(yield* pairing.status(b.id)).toEqual({ state: "pending" })
 
-        const okA = yield* pairing.consumeHttp(a.code, { id: "dev_1", name: "Phone", capabilities: ["client"] })
+        const okA = yield* pairing.consumeHttp(a.code, { id: "dev_1", name: "Phone", capability: "client" })
         expect(okA.ok).toBe(true)
         expect(yield* pairing.status(a.id)).toEqual({
           state: "paired",
-          device: { id: "dev_1", name: "Phone", capabilities: ["client"] },
+          device: { id: "dev_1", name: "Phone", capability: "client" },
         })
         expect(yield* pairing.status(b.id)).toEqual({ state: "pending" })
         expect((yield* pairing.consumeHttp(b.code)).ok).toBe(true)
@@ -180,37 +165,29 @@ describe("ServerPairing legacy compatibility and Devices token lifecycle", () =>
     runWithPairing(
       Effect.gen(function* () {
         const pairing = yield* ServerPairing.Service
-        const used: Array<{ id: string; device?: ServerPairing.DeviceSummary }> = []
-
-        const inv1 = yield* pairing.issueToken({
-          onUsed: (device, ctx) => {
-            used.push({ id: ctx.id, device })
-          },
-        })
-        const inv2 = yield* pairing.issueToken({
-          onUsed: (device, ctx) => {
-            used.push({ id: ctx.id, device })
-          },
-        })
+        const inv1 = yield* pairing.issueToken()
+        const inv2 = yield* pairing.issueToken()
         const inv3 = yield* pairing.issueToken()
 
-        const win = yield* pairing.consumeHttp(inv1.code, { id: "dev_ios", name: "iPhone", capabilities: ["client"] })
+        const win = yield* pairing.consumeHttp(inv1.code, { id: "dev_ios", name: "iPhone", capability: "client" })
         expect(win.ok).toBe(true)
-        expect(used).toEqual([{ id: inv1.id, device: { id: "dev_ios", name: "iPhone", capabilities: ["client"] } }])
+        expect(yield* pairing.status(inv1.id)).toEqual({
+          state: "paired",
+          device: { id: "dev_ios", name: "iPhone", capability: "client" },
+        })
 
         for (let i = 0; i < 12; i++) {
           expect(yield* pairing.consumeHttp(` ${inv1.code} `)).toEqual({ ok: false })
         }
         expect(yield* pairing.activeCount()).toBe(2)
 
-        const p2pOk = yield* pairing.consumeP2p(inv2.id, { id: "gpu-1", name: "gpu-1", capabilities: ["worker"] })
+        const p2pOk = yield* pairing.consumeP2p(inv2.id, { id: "gpu-1", name: "gpu-1", capability: "worker" })
         expect(p2pOk).toBe(true)
-        expect(yield* pairing.consumeP2p(inv2.id, { id: "gpu-1", name: "gpu-1", capabilities: ["worker"] })).toBe(false)
+        expect(yield* pairing.consumeP2p(inv2.id, { id: "gpu-1", name: "gpu-1", capability: "worker" })).toBe(false)
         expect(yield* pairing.status(inv2.id)).toEqual({
           state: "paired",
-          device: { id: "gpu-1", name: "gpu-1", capabilities: ["worker"] },
+          device: { id: "gpu-1", name: "gpu-1", capability: "worker" },
         })
-        expect(used[1]).toEqual({ id: inv2.id, device: { id: "gpu-1", name: "gpu-1", capabilities: ["worker"] } })
 
         expect(yield* pairing.consumeHttp(inv2.code)).toEqual({ ok: false })
         expect(yield* pairing.status(inv3.id)).toEqual({ state: "pending" })
@@ -241,10 +218,10 @@ describe("ServerPairing legacy compatibility and Devices token lifecycle", () =>
         expect(yield* pairing.status(worker.id)).toEqual({ state: "pending" })
 
         // P2P enrollment still redeems the workerOnly invitation cleanly.
-        expect(yield* pairing.consumeP2p(worker.id, { id: "gpu-1", name: "gpu-1", capabilities: ["worker"] })).toBe(true)
+        expect(yield* pairing.consumeP2p(worker.id, { id: "gpu-1", name: "gpu-1", capability: "worker" })).toBe(true)
         expect(yield* pairing.status(worker.id)).toEqual({
           state: "paired",
-          device: { id: "gpu-1", name: "gpu-1", capabilities: ["worker"] },
+          device: { id: "gpu-1", name: "gpu-1", capability: "worker" },
         })
       }),
     ))
@@ -261,13 +238,13 @@ describe("ServerPairing legacy compatibility and Devices token lifecycle", () =>
         expect(yield* pairing.reserveP2p(inv1.id)).toBeUndefined()
         expect(yield* pairing.consumeHttp(inv1.code)).toEqual({ ok: false })
         expect(yield* pairing.status(inv1.id)).toEqual({ state: "pending" })
-        expect(yield* pairing.consumeP2p(inv1.id, { id: "dev_1", capabilities: ["client"] })).toBe(false)
-        expect(yield* pairing.consumeP2p(inv1.id, { id: "dev_1", capabilities: ["client"] }, "claim_wrong")).toBe(false)
-        expect(yield* pairing.consumeP2p(inv1.id, { id: "dev_1", name: "Phone", capabilities: ["client"] }, claim1)).toBe(true)
-        expect(yield* pairing.consumeP2p(inv1.id, { id: "dev_1", capabilities: ["client"] }, claim1)).toBe(false)
+        expect(yield* pairing.consumeP2p(inv1.id, { id: "dev_1", capability: "client" })).toBe(false)
+        expect(yield* pairing.consumeP2p(inv1.id, { id: "dev_1", capability: "client" }, "claim_wrong")).toBe(false)
+        expect(yield* pairing.consumeP2p(inv1.id, { id: "dev_1", name: "Phone", capability: "client" }, claim1)).toBe(true)
+        expect(yield* pairing.consumeP2p(inv1.id, { id: "dev_1", capability: "client" }, claim1)).toBe(false)
         expect(yield* pairing.status(inv1.id)).toEqual({
           state: "paired",
-          device: { id: "dev_1", name: "Phone", capabilities: ["client"] },
+          device: { id: "dev_1", name: "Phone", capability: "client" },
         })
 
         // 2. HTTP redemption first prevents P2P reservation.
@@ -280,14 +257,14 @@ describe("ServerPairing legacy compatibility and Devices token lifecycle", () =>
         const claim3 = yield* pairing.reserveP2p(inv3.id)
         expect(claim3).toBeDefined()
         expect(yield* pairing.cancel(inv3.id, "cancelled")).toBe(true)
-        expect(yield* pairing.consumeP2p(inv3.id, { id: "dev_3", capabilities: ["client"] }, claim3)).toBe(false)
+        expect(yield* pairing.consumeP2p(inv3.id, { id: "dev_3", capability: "client" }, claim3)).toBe(false)
         expect(yield* pairing.status(inv3.id)).toEqual({ state: "cancelled" })
 
         const inv4 = yield* pairing.issueToken()
         const claim4 = yield* pairing.reserveP2p(inv4.id)
         expect(claim4).toBeDefined()
         expect(yield* pairing.cancelAll("policy")).toBe(1)
-        expect(yield* pairing.consumeP2p(inv4.id, { id: "dev_4", capabilities: ["client"] }, claim4)).toBe(false)
+        expect(yield* pairing.consumeP2p(inv4.id, { id: "dev_4", capability: "client" }, claim4)).toBe(false)
         expect(yield* pairing.status(inv4.id)).toEqual({ state: "policy" })
 
         // 4. Expiry invalidates an in-flight reservation.
@@ -295,33 +272,53 @@ describe("ServerPairing legacy compatibility and Devices token lifecycle", () =>
         const claim5 = yield* pairing.reserveP2p(inv5.id)
         expect(claim5).toBeDefined()
         yield* TestClock.adjust(ServerPairing.TTL)
-        expect(yield* pairing.consumeP2p(inv5.id, { id: "dev_5", capabilities: ["client"] }, claim5)).toBe(false)
+        expect(yield* pairing.consumeP2p(inv5.id, { id: "dev_5", capability: "client" }, claim5)).toBe(false)
         expect(yield* pairing.status(inv5.id)).toEqual({ state: "expired" })
       }),
     ))
 
-  test("cancel, cancelAll, expiry, setPairedDevice, terminal retention, and fault-isolated hooks", () =>
+  test("cancel, cancelAll, expiry, setPairedDevice, terminal retention, and fault-isolated onSettle hooks", () =>
     runWithPairing(
       Effect.gen(function* () {
         const pairing = yield* ServerPairing.Service
         const events: Array<string> = []
+        const attachSettle = (id: string, slot: number, onSettle: (status: "used" | "closed") => Effect.Effect<void> | void) =>
+          pairing.attachP2p(id, {
+            pairId: { slot, gen: 1 },
+            lookupKey: {
+              lookupSeed: new Uint8Array(32),
+              lookupIdentity: {
+                sigAlg: 1,
+                publicKey: new Uint8Array(32),
+                peerId: new Uint8Array(32),
+                id: "00".repeat(32),
+                sign: async () => new Uint8Array(64),
+              },
+              lookupPub: new Uint8Array(32),
+              lookupPubHex: "00".repeat(32),
+              lookupId: new Uint8Array(32),
+              lookupIdHex: "00".repeat(32),
+              psk: new Uint8Array(32),
+              wipe: () => {},
+            },
+            seq: 1,
+            onSettle: (status) => onSettle(status),
+          })
 
-        const inv1 = yield* pairing.issueToken({
-          onClose: (reason) => {
-            events.push(`inv1:${reason}`)
-            throw new Error("boom in hook")
-          },
+        const inv1 = yield* pairing.issueToken()
+        yield* attachSettle(inv1.id, 1, (status) => {
+          events.push(`inv1:${status}`)
+          throw new Error("boom in hook")
         })
-        const inv2 = yield* pairing.issueToken({
-          onClose: (reason) =>
-            Effect.sync(() => {
-              events.push(`inv2:${reason}`)
-            }),
-        })
-        const inv3 = yield* pairing.issueToken({
-          onClose: (reason) => {
-            events.push(`inv3:${reason}`)
-          },
+        const inv2 = yield* pairing.issueToken()
+        yield* attachSettle(inv2.id, 2, (status) =>
+          Effect.sync(() => {
+            events.push(`inv2:${status}`)
+          }),
+        )
+        const inv3 = yield* pairing.issueToken()
+        yield* attachSettle(inv3.id, 3, (status) => {
+          events.push(`inv3:${status}`)
         })
 
         // Cancel inv1 explicitly; throwing hook must not break cancellation.
@@ -332,27 +329,26 @@ describe("ServerPairing legacy compatibility and Devices token lifecycle", () =>
         // Consume inv3 then attach device summary via setPairedDevice.
         expect((yield* pairing.consumeHttp(inv3.code)).ok).toBe(true)
         expect(yield* pairing.status(inv3.id)).toEqual({ state: "paired" })
-        yield* pairing.setPairedDevice(inv3.id, { id: "dev_web", name: "Web", capabilities: ["client"] })
+        yield* pairing.setPairedDevice(inv3.id, { id: "dev_web", name: "Web", capability: "client" })
         expect(yield* pairing.status(inv3.id)).toEqual({
           state: "paired",
-          device: { id: "dev_web", name: "Web", capabilities: ["client"] },
+          device: { id: "dev_web", name: "Web", capability: "client" },
         })
 
         // cancelAll("policy") clears remaining active codes.
         expect(yield* pairing.cancelAll("policy")).toBe(1)
         expect(yield* pairing.status(inv2.id)).toEqual({ state: "policy" })
-        expect(events).toEqual(["inv1:cancelled", "inv2:policy"])
+        expect(events).toEqual(["inv1:closed", "inv3:used", "inv2:closed"])
 
-        // Passive TTL expiry after 5 minutes fires onClose("expired").
-        const inv4 = yield* pairing.issueToken({
-          onClose: (reason) => {
-            events.push(`inv4:${reason}`)
-          },
+        // Passive TTL expiry after 5 minutes marks expired and fires onSettle("closed").
+        const inv4 = yield* pairing.issueToken()
+        yield* attachSettle(inv4.id, 4, (status) => {
+          events.push(`inv4:${status}`)
         })
 
         yield* TestClock.adjust("5 minutes")
         expect(yield* pairing.status(inv4.id)).toEqual({ state: "expired" })
-        expect(events).toEqual(["inv1:cancelled", "inv2:policy", "inv4:expired"])
+        expect(events).toEqual(["inv1:closed", "inv3:used", "inv2:closed", "inv4:closed"])
         // Earlier terminal statuses have now passed their 5-minute retention.
         expect(yield* pairing.status(inv1.id)).toBeUndefined()
         expect(yield* pairing.status(inv2.id)).toBeUndefined()
@@ -371,10 +367,17 @@ describe("ServerPairing legacy compatibility and Devices token lifecycle", () =>
         const settled: Array<string> = []
         const makeKey = () => ({
           lookupSeed: new Uint8Array(32),
-          lookupIdentity: { publicKey: new Uint8Array(32), id: "00", sign: async () => new Uint8Array(64) },
+          lookupIdentity: {
+            sigAlg: 1,
+            publicKey: new Uint8Array(32),
+            peerId: new Uint8Array(32),
+            id: "00",
+            sign: async () => new Uint8Array(64),
+          },
           lookupPub: new Uint8Array(32),
           lookupPubHex: "00",
-          lookupHash: new Uint8Array(32),
+          lookupId: new Uint8Array(32),
+          lookupIdHex: "00",
           psk: new Uint8Array(32),
           wipe: () => {},
         })
@@ -451,21 +454,18 @@ describe("DeviceStreamTracker", () => {
     )
 
     // Register multiple handles for dev_a, including one that throws on close.
-    tracker.register("dev_a", DeviceStreamTracker.fromStream(duplex))
+    tracker.register("dev_a", { close: () => void duplex.destroy() })
     tracker.register("dev_a", {
       close: () => {
         throw new Error("socket already broken")
       },
     })
-    tracker.register(
-      "dev_a",
-      DeviceStreamTracker.fromWebSocket({
-        terminate: () => {
-          wsTerminated += 1
-        },
-      }),
-    )
-    tracker.register("dev_a", DeviceStreamTracker.fromFiber(fiber))
+    tracker.register("dev_a", {
+      close: () => {
+        wsTerminated += 1
+      },
+    })
+    tracker.register("dev_a", { close: () => void Effect.runFork(Fiber.interrupt(fiber)) })
 
     // Unregistered handle must NOT be closed on revoke.
     const unregisterEarly = tracker.register("dev_a", {
@@ -477,17 +477,11 @@ describe("DeviceStreamTracker", () => {
     unregisterEarly() // idempotent
 
     // Register handles for another paired device (old_1), a worker (gpu-1), and password principal.
-    tracker.register(
-      "old_1",
-      DeviceStreamTracker.fromWebSocket(
-        {
-          close: (code) => {
-            wsClosedCode = code
-          },
-        },
-        4001,
-      ),
-    )
+    tracker.register("old_1", {
+      close: () => {
+        wsClosedCode = 4001
+      },
+    })
     let workerClosed = 0
     tracker.register("gpu-1", {
       close: () => {
@@ -527,13 +521,13 @@ describe("DeviceStreamTracker", () => {
     expect(tracker.activeCount()).toBe(0)
   })
 
-  test("revokeMatching(isDevicePrincipal) closes device and worker handles (including worker:password) without closing password or legacy sessions", () => {
+  test("revokeMatching(isDevicePrincipal) closes device, upgraded old_* P2P, and worker handles without closing password or legacy HTTP sessions", () => {
     const tracker = DeviceStreamTracker.make()
     const closed: string[] = []
     const legacyHash = "a".repeat(64)
     for (const id of [
       DeviceStreamTracker.PASSWORD_PRINCIPAL_ID,
-      "old_legacy1",
+      "old_upgraded1",
       legacyHash,
       "dev_client1",
       "gpu-1",
@@ -543,14 +537,13 @@ describe("DeviceStreamTracker", () => {
       tracker.register(id, { close: () => closed.push(id) })
     }
 
-    expect(tracker.revokeMatching(DeviceStreamTracker.isDevicePrincipal)).toBe(4)
-    expect(closed.sort()).toEqual(["dev_client1", "gpu-1", "worker::handshake", "worker:password"])
+    expect(tracker.revokeMatching(DeviceStreamTracker.isDevicePrincipal)).toBe(5)
+    expect(closed.sort()).toEqual(["dev_client1", "gpu-1", "old_upgraded1", "worker::handshake", "worker:password"])
     expect(tracker.activeCount(DeviceStreamTracker.PASSWORD_PRINCIPAL_ID)).toBe(1)
-    expect(tracker.activeCount("old_legacy1")).toBe(1)
     expect(tracker.activeCount(legacyHash)).toBe(1)
 
-    // Policy deny (revokeAllPaired) also closes legacy sessions while still leaving password open.
-    expect(tracker.revokeAllPaired()).toBe(2)
+    // Policy deny (revokeAllPaired) also closes legacy HTTP sessions while still leaving password open.
+    expect(tracker.revokeAllPaired()).toBe(1)
     expect(tracker.activeCount(DeviceStreamTracker.PASSWORD_PRINCIPAL_ID)).toBe(1)
   })
 
@@ -611,7 +604,6 @@ describe("ServerAuth Principal, principal-bound file tickets, and URL redaction"
     const config: ServerAuth.Info = { password: Option.some("secret"), username: "opencode" }
     const now = 1_700_000_000_000
     const path = "gpu:~/clip.mp4"
-    const revoked = new Set<string>()
 
     const issued = ServerAuth.issuePrincipalFileTicket(config, path, "dev_phone:1.2", now)
     if (!issued) throw new Error("Expected principal file ticket")
@@ -619,44 +611,25 @@ describe("ServerAuth Principal, principal-bound file tickets, and URL redaction"
 
     const decoded = ServerAuth.decodePrincipalFileTicket(issued.ticket, path, config, now)
     expect(decoded).toEqual({ principalId: "dev_phone:1.2", expires: issued.expires })
-    expect(ServerAuth.verifyPrincipalFileTicket(issued.ticket, path, config, (id) => revoked.has(id), now)).toBe(true)
-
-    // Immediate revocation invalidates the ticket right away.
-    revoked.add("dev_phone:1.2")
-    expect(ServerAuth.verifyPrincipalFileTicket(issued.ticket, path, config, (id) => revoked.has(id), now)).toBe(false)
-    revoked.delete("dev_phone:1.2")
-    expect(ServerAuth.verifyPrincipalFileTicket(issued.ticket, path, config, (id) => revoked.has(id), now)).toBe(true)
 
     // Path scoping, expiry, password rotation, and tampering checks.
-    expect(ServerAuth.verifyPrincipalFileTicket(issued.ticket, "gpu:~/other.mp4", config, () => false, now)).toBe(false)
-    expect(ServerAuth.verifyPrincipalFileTicket(issued.ticket, path, config, () => false, issued.expires)).toBe(false)
+    expect(ServerAuth.decodePrincipalFileTicket(issued.ticket, "gpu:~/other.mp4", config, now)).toBeUndefined()
+    expect(ServerAuth.decodePrincipalFileTicket(issued.ticket, path, config, issued.expires)).toBeUndefined()
     expect(
-      ServerAuth.verifyPrincipalFileTicket(
+      ServerAuth.decodePrincipalFileTicket(
         issued.ticket,
         path,
         { ...config, password: Option.some("rotated") },
-        () => false,
         now,
       ),
-    ).toBe(false)
+    ).toBeUndefined()
 
-    // Tampered principalId must fail BEFORE calling isRevoked.
+    // Tampered principalId is rejected.
     const parts = issued.ticket.split(".")
     const forgedPrincipal = Buffer.from("dev_other", "utf8").toString("base64url")
-    let checkedRevoked = false
     expect(
-      ServerAuth.verifyPrincipalFileTicket(
-        `${parts[0]}.${forgedPrincipal}.${parts[2]}`,
-        path,
-        config,
-        () => {
-          checkedRevoked = true
-          return false
-        },
-        now,
-      ),
-    ).toBe(false)
-    expect(checkedRevoked).toBe(false)
+      ServerAuth.decodePrincipalFileTicket(`${parts[0]}.${forgedPrincipal}.${parts[2]}`, path, config, now),
+    ).toBeUndefined()
 
     // Cross-domain isolation: principal ticket cannot pass session or Basic auth.
     expect(ServerAuth.verifySession(issued.ticket, config)).toBe(false)
@@ -664,14 +637,14 @@ describe("ServerAuth Principal, principal-bound file tickets, and URL redaction"
       ServerAuth.authorized({ username: "opencode", password: Redacted.make(issued.ticket) }, config),
     ).toBe(false)
 
-    // Removed v1 file ticket (2-part, no principal ID) & session token cannot pass verifyPrincipalFileTicket.
+    // Removed v1 file ticket (2-part, no principal ID) & session token cannot pass decodePrincipalFileTicket.
     const v1Exp = String(Math.floor(now / 1000) + ServerAuth.FILE_TICKET_TTL_SECONDS)
     const v1Key = createHmac("sha256", "secret").update("opencode-machine-file-v1").digest()
     const v1Mac = createHmac("sha256", v1Key).update(`${v1Exp}\n${path}`).digest("base64url")
     const session = ServerAuth.issueSession(config, now)
     if (!session) throw new Error("Expected session token")
-    expect(ServerAuth.verifyPrincipalFileTicket(`${v1Exp}.${v1Mac}`, path, config, () => false, now)).toBe(false)
-    expect(ServerAuth.verifyPrincipalFileTicket(session, path, config, () => false, now)).toBe(false)
+    expect(ServerAuth.decodePrincipalFileTicket(`${v1Exp}.${v1Mac}`, path, config, now)).toBeUndefined()
+    expect(ServerAuth.decodePrincipalFileTicket(session, path, config, now)).toBeUndefined()
 
     // Missing password or empty principalId refuses issuance.
     expect(ServerAuth.issuePrincipalFileTicket(config, path, "", now)).toBeUndefined()

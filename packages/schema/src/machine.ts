@@ -24,19 +24,6 @@ export const Version = Schema.String.check(
 ).annotate({ identifier: "Machine.Version" })
 export type Version = typeof Version.Type
 
-/** How an update waits for work in progress: `drain` lets it finish and refuses new work; `force` stops it. */
-export const UpdateMode = Schema.Literals(["drain", "force"]).annotate({ identifier: "Machine.UpdateMode" })
-export type UpdateMode = typeof UpdateMode.Type
-
-/**
- * Where an update is: fetching and verifying the new version, staged and waiting for work in progress, exiting so the
- * supervisor starts the new version, or already on that version.
- */
-export const UpdateState = Schema.Literals(["downloading", "draining", "restarting", "up-to-date"]).annotate({
-  identifier: "Machine.UpdateState",
-})
-export type UpdateState = typeof UpdateState.Type
-
 /** Why the server refused a worker that proved its key: it cannot serve the worker's first message. */
 export const Refusal = Schema.Union([
   /** The worker speaks a different protocol version than this server. Update whichever is older. */
@@ -48,10 +35,9 @@ export type Refusal = typeof Refusal.Type
 
 /** How an online machine's worker is connected to this server. */
 export const Transport = Schema.Union([
-  Schema.Struct({ type: Schema.Literal("websocket") }),
   Schema.Struct({
-    type: Schema.Literal("blood-p2p"),
-    /** The path blood-p2p selected, once it has one. */
+    type: Schema.Literal("p2p"),
+    /** The path selected, once it has one. */
     route: Schema.optionalKey(
       Schema.Struct({
         path: Schema.Literals(["direct", "relayed"]),
@@ -59,12 +45,11 @@ export const Transport = Schema.Union([
       }),
     ),
   }),
+  Schema.Struct({ type: Schema.Literal("http") }),
 ]).annotate({ identifier: "Machine.Transport" })
 export type Transport = typeof Transport.Type
 
 export const Status = Schema.Union([
-  /** Added, and no worker has joined it yet. */
-  Schema.Struct({ type: Schema.Literal("unpaired") }),
   /** Joined, and no worker is connected. */
   Schema.Struct({ type: Schema.Literal("offline") }),
   Schema.Struct({
@@ -123,21 +108,22 @@ const isRelayAuthority = (authority: string) => {
 }
 
 const isRelayUrl = (value: string) => {
-  if (value.length === 0 || /[\x00-\x20\x7f\\]/.test(value)) return false
-  const prefix = ["wss://", "ws://", "https://", "http://"].find((p) => value.startsWith(p))
+  if (value.length === 0 || value.includes("#") || /[\x00-\x20\x7f\\]/.test(value)) return false
+  const lower = value.toLowerCase()
+  const prefix = ["wss://", "ws://"].find((p) => lower.startsWith(p))
   if (prefix === undefined) return false
   const rest = value.slice(prefix.length)
-  const end = rest.search(/[/?#]/)
+  const end = rest.search(/[/?]/)
   const authority = end < 0 ? rest : rest.slice(0, end)
   return isRelayAuthority(authority) && URL.canParse(value)
 }
 
-/** A `wss://`, `ws://`, `https://`, or `http://` URL for a blood-p2p relay server. */
+/** A `wss://` or `ws://` URL for a blood-p2p relay server. */
 export const RelayUrl = Schema.String.check(
   Schema.makeFilter(isRelayUrl, {
     // Provide portable metadata for httpapi-codegen's `checksPortable`; `isRelayUrl` enforces the full rule set.
-    ...Schema.isPattern(/^(?:wss?|https?):\/\/[^/?#\\@\x00-\x20\x7f]+(?:[/?#][^\\\x00-\x20\x7f]*)?$/).annotations,
-    expected: "a wss://, ws://, https://, or http:// relay URL",
+    ...Schema.isPattern(/^[wW][sS][sS]?:\/\/[^/?#\\@\x00-\x20\x7f]+(?:[/?][^#\\\x00-\x20\x7f]*)?$/).annotations,
+    expected: "a wss:// or ws:// relay URL without a fragment",
   }),
 )
 export type RelayUrl = typeof RelayUrl.Type
