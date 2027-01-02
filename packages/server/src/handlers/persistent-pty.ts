@@ -28,7 +28,6 @@ import { requestRef } from "../location"
 import { Devices } from "@opencode/core/device"
 import {
   isPrincipalRevoked,
-  principalKey,
   resolvePrincipal,
   singleSearchParam,
 } from "../middleware/authorization"
@@ -98,10 +97,10 @@ export const PersistentPtyHandler = HttpApiBuilder.group(Api, "server.experiment
       .handleRaw("device.link", (ctx) => deviceLink(ctx.request))
       .handle("device.list", (ctx) => device.list(ctx.request))
       .handle("device.remove", (ctx) => device.remove(ctx.params.id))
-      .handle("device.add", (ctx) => device.add(ctx.payload))
+      .handle("device.self.key", (ctx) => device.registerSelfKey(ctx.payload, ctx.request))
       .handle("device.self.worker.register", (ctx) => device.registerSelfWorker(ctx.payload, ctx.request))
       .handle("device.self.worker.remove", (ctx) => device.removeSelfWorker(ctx.request))
-      .handle("device.update", (ctx) => device.update(ctx.params.id, ctx.payload))
+      .handle("pair.create", (ctx) => device.pairCreate(ctx.payload))
       .handle("pair.cancel", (ctx) => device.pairCancel(ctx.params.id))
       .handle("pair.status", (ctx) => device.pairStatus(ctx.params.id))
       .handle("device.file.ticket", (ctx) => device.fileTicket(ctx.query.path, ctx.request))
@@ -237,7 +236,7 @@ export const PersistentPtyHandler = HttpApiBuilder.group(Api, "server.experiment
           return {
             data: yield* tickets.issue({
               ptyID: ctx.params.ptyID,
-              ...(principal ? { principalId: principalKey(principal) } : {}),
+              ...(principal ? { principalId: ServerAuth.principalId(principal) } : {}),
             }),
           }
         }),
@@ -260,7 +259,7 @@ export const PersistentPtyHandler = HttpApiBuilder.group(Api, "server.experiment
           } else if (ServerAuth.required(auth)) {
             const principal = yield* resolvePrincipal(ctx.request, auth, devices)
             if (!principal) return HttpServerResponse.empty({ status: 401 })
-            trackedPrincipal = principalKey(principal)
+            trackedPrincipal = ServerAuth.principalId(principal)
           }
 
           const cursor = Number(singleSearchParam(params, "cursor") ?? "0")

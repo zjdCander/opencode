@@ -144,15 +144,15 @@ export const DeviceEndpoints = [
       "Remove a paired device (worker, client, or older legacy token), immediately closing live connections, deleting push registrations, and invalidating tickets.",
     ),
   ),
-  HttpApiEndpoint.post("device.add", "/api/experimental/device/add", {
-    payload: Device.AddPayload,
-    success: Schema.Struct({ data: Device.AddResult }),
-    error: [InvalidRequestError, ForbiddenError, ConflictError, ServiceUnavailableError],
+  HttpApiEndpoint.put("device.self.key", "/api/experimental/device/self/key", {
+    payload: Device.RegisterSelfKeyPayload,
+    success: Schema.Struct({ data: Device.SelfKeyResult }),
+    error: [InvalidRequestError, ForbiddenError, DeviceNotFoundError, ConflictError, ServiceUnavailableError],
   }).annotateMerge(
     deviceAnnotations(
-      "add",
-      "Create pre-named worker pairing code",
-      "Create a short-lived, single-use four-word pairing code reserved for a worker with the given name.",
+      "self.key",
+      "Register caller's P2P client key",
+      "Bind or enroll a 32-byte Ed25519 client public key (64-character lowercase hex) for the calling client to upgrade to P2P, returning the device ID, server public key, and active relay URLs.",
     ),
   ),
   HttpApiEndpoint.post("device.self.worker.register", "/api/experimental/device/self/worker", {
@@ -163,7 +163,7 @@ export const DeviceEndpoints = [
     deviceAnnotations(
       "self.worker.register",
       "Register caller's worker key",
-      "Link or rotate a 32-byte Ed25519 worker public key on the calling paired client device so it can also connect as a worker over opencode-link/1.",
+      "Link or rotate a 32-byte Ed25519 worker public key (64-character lowercase hex) on the calling paired client device so it can also connect as a worker over opencode-link/1.",
     ),
   ),
   HttpApiEndpoint.delete("device.self.worker.remove", "/api/experimental/device/self/worker", {
@@ -176,16 +176,15 @@ export const DeviceEndpoints = [
       "Disable worker capability on the calling paired client device, removing its backing worker entry and closing active opencode-link/1 connections without unpairing the client.",
     ),
   ),
-  HttpApiEndpoint.post("device.update", "/api/experimental/device/:id/update", {
-    params: { id: Schema.String },
-    payload: Device.UpdatePayload,
-    success: Schema.Struct({ data: Device.UpdateResult }),
-    error: [InvalidRequestError, ForbiddenError, DeviceNotFoundError, ConflictError, ServiceUnavailableError],
+  HttpApiEndpoint.post("pair.create", "/api/experimental/pair", {
+    payload: Device.PairPayload,
+    success: Schema.Struct({ data: Device.PairResult }),
+    error: [InvalidRequestError, ForbiddenError, ConflictError, ServiceUnavailableError],
   }).annotateMerge(
-    deviceAnnotations(
-      "update",
-      "Update a worker device",
-      "Ask an online worker device to update itself to a version, fetched and verified from its own update source, and return its first answer. `drain` (the default) waits for running commands and port forwards to finish; `force` stops them.",
+    pairAnnotations(
+      "create",
+      "Create a pairing code",
+      "Create a short-lived, single-use 22-character pairing token, optionally restricted to a worker or reserved for a worker with the given name.",
     ),
   ),
   HttpApiEndpoint.delete("pair.cancel", "/api/experimental/pair/:id", {
@@ -207,7 +206,7 @@ export const DeviceEndpoints = [
     pairAnnotations(
       "status",
       "Get pairing invitation status",
-      "Check whether a pairing invitation is still pending or has settled (paired, cancelled, expired, guess_limit, or policy), with the paired device summary when paired.",
+      "Check whether a pairing invitation is still pending or has settled (paired, cancelled, expired, or policy), with the paired device summary when paired.",
     ),
   ),
   HttpApiEndpoint.post("device.file.ticket", "/api/experimental/device/file/ticket", {

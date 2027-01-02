@@ -9,7 +9,7 @@ import { Environment } from "@opencode/core/environment/index"
 import { Frames } from "@opencode/core/machine/frames"
 import { Identity } from "@opencode/core/machine/identity"
 import { Machine } from "@opencode/core/machine/index"
-import { Join } from "@opencode/core/machine/join"
+import { Devices } from "@opencode/core/device"
 import { Link } from "@opencode/core/machine/link"
 import { Machines } from "@opencode/core/machine/machines"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -21,7 +21,6 @@ import {
   Effect,
   Exit,
   Fiber,
-  Option,
   Queue,
   Result,
   Schema,
@@ -56,12 +55,12 @@ const global = (directory: string) =>
   )
 
 const layers = (directory: string) =>
-  AppNodeBuilder.build(LayerNode.group([Database.node, Machines.node, Identity.node]), [
+  AppNodeBuilder.build(LayerNode.group([Database.node, Devices.node, Machines.node, Identity.node]), [
     global(directory),
     Database.node.replace(Database.configured({ path: path.join(directory, "opencode.db") })),
   ])
 
-const withHome = <A, E>(body: Effect.Effect<A, E, Machines.Service | Identity.Service | Scope.Scope>) =>
+const withHome = <A, E>(body: Effect.Effect<A, E, Devices.Service | Machines.Service | Identity.Service | Scope.Scope>) =>
   Effect.gen(function* () {
     const tmp = yield* tmpdirScoped()
     return yield* body.pipe(Effect.provide(layers(tmp.path), { local: true }))
@@ -134,8 +133,12 @@ it.live("joins a machine over workerd's socket, frees its place after the handsh
   withHome(
     Effect.gen(function* () {
       const machines = yield* Machines.Service
+      const devices = yield* Devices.Service
+      const identity = yield* Identity.Service
       const id = yield* machines.add("gpu")
-      const join = Option.getOrThrow(Join.decode(yield* machines.invite(id, { reach: [] })))
+      const workerKey = Identity.fromSeed(randomBytes(32))
+      yield* devices.enrollP2pDevice({ role: "worker", key: workerKey.publicKey, fixedWorkerName: id })
+      const homeKey = yield* identity.publicKey()
       const pair = yield* socketPair
       const released = yield* Deferred.make<void>()
       const served = yield* Effect.forkChild(
@@ -150,9 +153,8 @@ it.live("joins a machine over workerd's socket, frees its place after the handsh
         connect: (connection) =>
           Effect.gen(function* () {
             const linked = yield* Link.connect(pair.carrier, {
-              home: join.home,
-              identity: Identity.fromSeed(randomBytes(32)),
-              secret: join.secret,
+              home: homeKey,
+              identity: workerKey,
             })
             linked.send(connection.hello)
             yield* Effect.raceFirst(
@@ -233,8 +235,12 @@ it.live("delivers hello-refused before closing with 1008 when a paired worker sp
   withHome(
     Effect.gen(function* () {
       const machines = yield* Machines.Service
+      const devices = yield* Devices.Service
+      const identity = yield* Identity.Service
       const id = yield* machines.add("gpu")
-      const join = Option.getOrThrow(Join.decode(yield* machines.invite(id, { reach: [] })))
+      const workerKey = Identity.fromSeed(randomBytes(32))
+      yield* devices.enrollP2pDevice({ role: "worker", key: workerKey.publicKey, fixedWorkerName: id })
+      const homeKey = yield* identity.publicKey()
       const pair = yield* socketPair
       const released = yield* Deferred.make<void>()
       const served = yield* Effect.forkChild(
@@ -242,9 +248,8 @@ it.live("delivers hello-refused before closing with 1008 when a paired worker sp
         { startImmediately: true },
       )
       const dialed = yield* Link.dial(pair.carrier, {
-        home: join.home,
-        identity: Identity.fromSeed(randomBytes(32)),
-        secret: join.secret,
+        home: homeKey,
+        identity: workerKey,
       })
       yield* Frames.write(
         pair.carrier,
@@ -394,7 +399,13 @@ const boot = (storage: ReturnType<typeof makeDurableObjectStorage>, state: Worke
       )
       const link = yield* WorkerdMachineLink.make({ state }, { rekeyInterval: 3 }).pipe(Effect.provide(context))
       const http = yield* ServerFetch.serve(context, ServerFetch.middleware({}))
-      return { http, link, machines: Context.get(context, Machines.Service) }
+      return {
+        http,
+        link,
+        machines: Context.get(context, Machines.Service),
+        devices: Context.get(context, Devices.Service),
+        identity: Context.get(context, Identity.Service),
+      }
     }).pipe(Scope.provide(scope))
   })
 
@@ -477,7 +488,9 @@ const joined = Effect.gen(function* () {
   const first = yield* boot(storage, ctx)
   route.current = first.link
   const id = yield* first.machines.add("gpu")
-  const join = Option.getOrThrow(Join.decode(yield* first.machines.invite(id, { reach: [] })))
+  const workerKey = Identity.fromSeed(randomBytes(32))
+  yield* first.devices.enrollP2pDevice({ role: "worker", key: workerKey.publicKey, fixedWorkerName: id })
+  const homeKey = yield* first.identity.publicKey()
   const pair = yield* hibernatable(route)
   const upgrade = first.link(
     new Request("http://opencode.local/api/experimental/device/link", { headers: { upgrade: "websocket" } }),
@@ -493,9 +506,8 @@ const joined = Effect.gen(function* () {
       Effect.gen(function* () {
         dials.count++
         const linked = yield* Link.connect(pair.carrier, {
-          home: join.home,
-          identity: Identity.fromSeed(randomBytes(32)),
-          secret: join.secret,
+          home: homeKey,
+          identity: workerKey,
           rekeyInterval: 3,
         })
         linked.send(connection.hello)
@@ -521,9 +533,17 @@ const listed = (http: (request: Request) => Promise<Response>) =>
   Effect.promise(async () => {
     const response = await http(new Request("http://opencode.local/api/experimental/device"))
     const rows = Schema.decodeUnknownSync(
-      Schema.Struct({ data: Schema.Array(Schema.Struct({ id: Schema.String, status: Schema.Unknown })) }),
+      Schema.Struct({
+        data: Schema.Array(
+          Schema.Struct({
+            id: Schema.String,
+            platform: Schema.optional(Schema.NullOr(Schema.String)),
+            status: Schema.Unknown,
+          }),
+        ),
+      }),
     )(await response.json()).data
-    return rows.map(({ id, status }) => ({ id, status }))
+    return rows.map(({ id, platform, status }) => ({ id, ...(platform ? { platform } : {}), status }))
   })
 
 const sleep = (machines: Machines.Interface, id: Environment.ID) =>
@@ -550,7 +570,7 @@ it.live(
         const files = (yield* next.machines.get(home.id)).files
         expect((yield* files.read("/before")).bytes).toEqual(new Uint8Array([1, 2, 3]))
         expect(yield* listed(next.http)).toEqual([
-          { id: "gpu", status: expect.objectContaining({ type: "online", os: "linux" }) },
+          { id: "gpu", platform: "linux/x64", status: expect.objectContaining({ type: "online" }) },
         ])
 
         // Many frames both ways with a rekey every third message: one nonce or key out of step fails the link.
@@ -584,7 +604,7 @@ it.live("keeps the object awake while a machine has work in flight, and never re
     // Made before the wake that runs its process, so it closes once that wake is gone, as the process is then.
     const work = yield* detached
     const second = yield* home.wake
-    expect(yield* listed(second.http)).toEqual([{ id: "gpu", status: expect.objectContaining({ type: "online" }) }])
+    expect(yield* listed(second.http)).toEqual([{ id: "gpu", platform: "linux/x64", status: expect.objectContaining({ type: "online" }) }])
     const files = (yield* second.machines.get(home.id)).files
     yield* files.write("/after", new Uint8Array([4]))
     expect((yield* files.read("/after")).bytes).toEqual(new Uint8Array([4]))

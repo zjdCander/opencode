@@ -1,16 +1,9 @@
 import { expect } from "bun:test"
 import { NodeHttpServer } from "@effect/platform-node"
-import {
-  isConflictError,
-  isDeviceNotFoundError,
-  isForbiddenError,
-  isInvalidRequestError,
-  isServiceUnavailableError,
-  OpenCode,
-} from "@opencode/client"
+import { isForbiddenError, isInvalidRequestError, OpenCode } from "@opencode/client"
 import { Identity } from "@opencode/core/machine/identity"
 import { Machine } from "@opencode/core/machine/index"
-import { Join } from "@opencode/core/machine/join"
+import { Devices } from "@opencode/core/device"
 import { Link } from "@opencode/core/machine/link"
 import { Machines } from "@opencode/core/machine/machines"
 import { DEVICE_LINK_PATH } from "@opencode/protocol/groups/device"
@@ -63,6 +56,8 @@ const start = Effect.fnUntraced(function* (devicesFlag: boolean) {
   const link = new URL(DEVICE_LINK_PATH, base)
   link.protocol = "ws:"
   const machines = Context.get(context, Machines.Service)
+  const devices = Context.get(context, Devices.Service)
+  const identity = Context.get(context, Identity.Service)
   return {
     base,
     link,
@@ -70,7 +65,9 @@ const start = Effect.fnUntraced(function* (devicesFlag: boolean) {
     invite: (name: string) =>
       Effect.gen(function* () {
         const id = yield* machines.add(name)
-        return Option.getOrThrow(Join.decode(yield* machines.invite(id, { reach: [] })))
+        const worker = Identity.fromSeed(randomBytes(32))
+        yield* devices.enrollP2pDevice({ role: "worker", key: worker.publicKey, fixedWorkerName: id })
+        return { home: yield* identity.publicKey(), identity: worker }
       }),
     api: OpenCode.make({ baseUrl: base, headers: { authorization } }),
   }
@@ -109,9 +106,8 @@ it.live("rejects every device management route with 403 ForbiddenError while dev
       Promise.all(
         [
           server.api.experimental.device.list(),
-          server.api.experimental.device.add({ name: "gpu" }),
+          server.api.experimental.pair.create({ name: "gpu", workerOnly: true }),
           server.api.experimental.device.remove({ id: "gpu" }),
-          server.api.experimental.device.update({ id: "gpu" }),
         ].map((call) =>
           call.then(
             () => undefined,
@@ -120,128 +116,7 @@ it.live("rejects every device management route with 403 ForbiddenError while dev
         ),
       ),
     )
-    expect(results.map(isForbiddenError)).toEqual([true, true, true, true])
-  }),
-)
-
-it.live("updates a connected worker device and maps each failure to a declared error", () =>
-  Effect.gen(function* () {
-    const server = yield* start(true)
-    const invite = yield* server.invite("gpu")
-    const legacyInvite = yield* server.invite("legacy")
-    yield* server.machines.add("laptop")
-
-    const updateError = (input: { readonly id: string; readonly version?: string; readonly mode?: "drain" | "force" }) =>
-      Effect.promise(() =>
-        server.api.experimental.device.update(input).then(
-          () => undefined,
-          (error) => error,
-        ),
-      )
-
-    const unknown = yield* updateError({ id: "missing" })
-    expect(isDeviceNotFoundError(unknown)).toBe(true)
-    const offline = yield* updateError({ id: "laptop" })
-    expect(isServiceUnavailableError(offline)).toBe(true)
-    const badVersion = yield* updateError({ id: "gpu", version: "not-a-version" })
-    expect(isInvalidRequestError(badVersion)).toBe(true)
-
-    const gpuSocket = yield* dialSocket(server.link)
-    const gpuLink = yield* Link.connect(gpuSocket, {
-      home: invite.home,
-      identity: Identity.fromSeed(randomBytes(32)),
-      secret: invite.secret,
-    })
-    gpuLink.send({
-      type: "hello",
-      protocol: 3,
-      os: "linux",
-      arch: "x64",
-      home: "/home/worker",
-      instance: Machine.Instance.make(crypto.randomUUID()),
-      processes: [],
-      version: "0.2.0",
-    })
-
-    const legacySocket = yield* dialSocket(server.link)
-    const legacyLink = yield* Link.connect(legacySocket, {
-      home: legacyInvite.home,
-      identity: Identity.fromSeed(randomBytes(32)),
-      secret: legacyInvite.secret,
-    })
-    legacyLink.send({
-      type: "hello",
-      protocol: 3,
-      os: "linux",
-      arch: "x64",
-      home: "/home/worker",
-      instance: Machine.Instance.make(crypto.randomUUID()),
-      processes: [],
-    })
-
-    yield* gpuLink.messages.pipe(
-      Stream.runForEach((message) =>
-        Effect.sync(() => {
-          if (message.type !== "update") return
-          if (message.version === "0.3.0") {
-            gpuLink.send({
-              type: "update",
-              req: message.req,
-              ok: true,
-              state: "downloading",
-              runningProcesses: 1,
-              activeForwards: 0,
-            })
-            return
-          }
-          if (message.version === "0.4.0") {
-            gpuLink.send({
-              type: "update",
-              req: message.req,
-              ok: false,
-              message: "checksum mismatch",
-            })
-            return
-          }
-          gpuLink.send({
-            type: "update",
-            req: message.req,
-            ok: true,
-            state: "up-to-date",
-          })
-        }),
-      ),
-      Effect.forkScoped,
-    )
-
-    yield* Effect.gen(function* () {
-      while (true) {
-        const listed = yield* Effect.promise(() => server.api.experimental.device.list())
-        const onlineIds = new Set(listed.filter((d) => d.status.type === "online").map((d) => d.id))
-        if (onlineIds.has("gpu") && onlineIds.has("legacy")) return
-        yield* turn
-      }
-    })
-
-    expect(yield* Effect.promise(() => server.api.experimental.device.update({ id: "gpu", version: "0.3.0" }))).toEqual({
-      device: "gpu",
-      version: "0.3.0",
-      state: "downloading",
-      runningProcesses: 1,
-      activeForwards: 0,
-    })
-
-    expect(yield* Effect.promise(() => server.api.experimental.device.update({ id: "gpu", mode: "force" }))).toEqual({
-      device: "gpu",
-      version: Machine.WORKER_VERSION,
-      state: "up-to-date",
-    })
-
-    const failed = yield* updateError({ id: "gpu", version: "0.4.0" })
-    expect(isConflictError(failed)).toBe(true)
-
-    const unsupported = yield* updateError({ id: "legacy" })
-    expect(isConflictError(unsupported)).toBe(true)
+    expect(results.map(isForbiddenError)).toEqual([true, true, true])
   }),
 )
 
@@ -252,8 +127,7 @@ it.live("refuses Windows network shares and device paths with 400 before asking 
     const socket = yield* dialSocket(server.link)
     const linked = yield* Link.connect(socket, {
       home: invite.home,
-      identity: Identity.fromSeed(randomBytes(32)),
-      secret: invite.secret,
+      identity: invite.identity,
     })
     linked.send({
       type: "hello",
@@ -303,8 +177,7 @@ it.live("a file ticket reads its one path without credentials and authenticates 
     const socket = yield* dialSocket(server.link)
     const linked = yield* Link.connect(socket, {
       home: invite.home,
-      identity: Identity.fromSeed(randomBytes(32)),
-      secret: invite.secret,
+      identity: invite.identity,
     })
     linked.send({
       type: "hello",
@@ -384,8 +257,17 @@ it.live("a file ticket reads its one path without credentials and authenticates 
     expect(yield* get(issued.url, { range: "bytes=2-5" })).toEqual({ status: 206, body: "2345" })
 
     const config = { password: Option.some("secret"), username: "opencode" }
-    const expired = ServerAuth.issueFileTicket(config, path, Date.now() - 2 * ServerAuth.FILE_TICKET_TTL_SECONDS * 1000)
-    const rotated = ServerAuth.issueFileTicket({ ...config, password: Option.some("rotated") }, path)
+    const expired = ServerAuth.issuePrincipalFileTicket(
+      config,
+      path,
+      ServerAuth.PASSWORD_PRINCIPAL_ID,
+      Date.now() - 2 * ServerAuth.FILE_TICKET_TTL_SECONDS * 1000,
+    )
+    const rotated = ServerAuth.issuePrincipalFileTicket(
+      { ...config, password: Option.some("rotated") },
+      path,
+      ServerAuth.PASSWORD_PRINCIPAL_ID,
+    )
     const rejected = [
       read({ path: "gpu:~/other.mp4", ticket }),
       read({ path: "gpu:/home/worker/clip.mp4", ticket }),

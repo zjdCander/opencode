@@ -320,13 +320,13 @@ import type {
   ExperimentalDeviceListOutput,
   ExperimentalDeviceRemoveInput,
   ExperimentalDeviceRemoveOutput,
-  ExperimentalDeviceAddInput,
-  ExperimentalDeviceAddOutput,
+  ExperimentalDeviceSelfKeyInput,
+  ExperimentalDeviceSelfKeyOutput,
   ExperimentalDeviceSelfWorkerRegisterInput,
   ExperimentalDeviceSelfWorkerRegisterOutput,
   ExperimentalDeviceSelfWorkerRemoveOutput,
-  ExperimentalDeviceUpdateInput,
-  ExperimentalDeviceUpdateOutput,
+  ExperimentalPairCreateInput,
+  ExperimentalPairCreateOutput,
   ExperimentalPairCancelInput,
   ExperimentalPairCancelOutput,
   ExperimentalPairStatusInput,
@@ -1708,19 +1708,19 @@ export function make(options: ClientOptions) {
             },
             requestOptions,
           ),
-        add: (input: ExperimentalDeviceAddInput, requestOptions?: RequestOptions) =>
-          request<{ readonly data: ExperimentalDeviceAddOutput }>(
-            {
-              method: "POST",
-              path: `/api/experimental/device/add`,
-              body: { name: input["name"] },
-              successStatus: 200,
-              declaredStatuses: [400, 401, 403, 409, 503],
-              empty: false,
-            },
-            requestOptions,
-          ).then((value) => value.data),
         self: {
+          key: (input: ExperimentalDeviceSelfKeyInput, requestOptions?: RequestOptions) =>
+            request<{ readonly data: ExperimentalDeviceSelfKeyOutput }>(
+              {
+                method: "PUT",
+                path: `/api/experimental/device/self/key`,
+                body: { key: input["key"], name: input["name"], platform: input["platform"] },
+                successStatus: 200,
+                declaredStatuses: [400, 401, 403, 404, 409, 503],
+                empty: false,
+              },
+              requestOptions,
+            ).then((value) => value.data),
           worker: {
             register: (input: ExperimentalDeviceSelfWorkerRegisterInput, requestOptions?: RequestOptions) =>
               request<{ readonly data: ExperimentalDeviceSelfWorkerRegisterOutput }>(
@@ -1747,18 +1747,6 @@ export function make(options: ClientOptions) {
               ),
           },
         },
-        update: (input: ExperimentalDeviceUpdateInput, requestOptions?: RequestOptions) =>
-          request<{ readonly data: ExperimentalDeviceUpdateOutput }>(
-            {
-              method: "POST",
-              path: `/api/experimental/device/${encodeURIComponent(input.id)}/update`,
-              body: { version: input["version"], mode: input["mode"] },
-              successStatus: 200,
-              declaredStatuses: [400, 401, 403, 404, 409, 503],
-              empty: false,
-            },
-            requestOptions,
-          ).then((value) => value.data),
         file: {
           ticket: (input: ExperimentalDeviceFileTicketInput, requestOptions?: RequestOptions) =>
             request<{ readonly data: ExperimentalDeviceFileTicketOutput }>(
@@ -1800,6 +1788,18 @@ export function make(options: ClientOptions) {
         },
       },
       pair: {
+        create: (input?: ExperimentalPairCreateInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: ExperimentalPairCreateOutput }>(
+            {
+              method: "POST",
+              path: `/api/experimental/pair`,
+              body: { name: input?.["name"], workerOnly: input?.["workerOnly"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 403, 409, 503],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
         cancel: (input: ExperimentalPairCancelInput, requestOptions?: RequestOptions) =>
           request<ExperimentalPairCancelOutput>(
             {

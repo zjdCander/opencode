@@ -57,9 +57,9 @@ export type ServerInfoOutput = {
   readonly hostname?: string | undefined
   readonly urls: ReadonlyArray<string>
   readonly paths: { readonly tmp: string }
-  readonly capabilities?:
+  readonly capabilities?: { readonly persistentPty?: boolean | undefined } | undefined
+  readonly experimental?:
     | {
-        readonly persistentPty?: boolean | undefined
         readonly devices?:
           | {
               readonly management?: boolean | undefined
@@ -69,15 +69,13 @@ export type ServerInfoOutput = {
           | undefined
       }
     | undefined
-  readonly relays?: ReadonlyArray<string> | undefined
 }
 export type ServerInfoOperation<E = never> = () => Effect.Effect<ServerInfoOutput, E>
 
 export type ServerPairOutput = {
   readonly code: string
   readonly expires_in: number
-  readonly id?: string | undefined
-  readonly words?: boolean | undefined
+  readonly experimental?: { readonly id?: string | undefined } | undefined
 }
 export type ServerPairOperation<E = never> = () => Effect.Effect<ServerPairOutput, E>
 
@@ -2829,10 +2827,8 @@ export type ExperimentalArtifactsDeleteOperation<E = never> = (
 export type ExperimentalDeviceListOutput = ReadonlyArray<{
   readonly id: string
   readonly name?: string | null | undefined
-  readonly role: string
-  readonly kind: "worker" | "client" | "legacy"
-  readonly capabilities?: ReadonlyArray<"client" | "worker"> | undefined
-  readonly workerId?: string | null | undefined
+  readonly capabilities: ReadonlyArray<"client" | "worker">
+  readonly legacy?: boolean | undefined
   readonly platform?: string | null | undefined
   readonly pairedAt?: number | null | undefined
   readonly lastSeen?: number | null | undefined
@@ -2842,17 +2838,11 @@ export type ExperimentalDeviceListOutput = ReadonlyArray<{
     | { readonly type: "offline" }
     | {
         readonly type: "online"
-        readonly os?: string
-        readonly arch?: string
         readonly version?: string
         readonly connection?:
           | { readonly type: "p2p"; readonly route?: { readonly path: "direct" | "relayed"; readonly rtt?: number } }
           | { readonly type: "websocket" }
           | { readonly type: "http" }
-          | {
-              readonly type: "blood-p2p"
-              readonly route?: { readonly path: "direct" | "relayed"; readonly rtt: number }
-            }
       }
     | {
         readonly type: "incompatible"
@@ -2870,11 +2860,19 @@ export type ExperimentalDeviceRemoveOperation<E = never> = (
   input: ExperimentalDeviceRemoveInput,
 ) => Effect.Effect<ExperimentalDeviceRemoveOutput, E>
 
-export type ExperimentalDeviceAddInput = { readonly name: string }
-export type ExperimentalDeviceAddOutput = { readonly id: string; readonly code: string; readonly expires_in: number }
-export type ExperimentalDeviceAddOperation<E = never> = (
-  input: ExperimentalDeviceAddInput,
-) => Effect.Effect<ExperimentalDeviceAddOutput, E>
+export type ExperimentalDeviceSelfKeyInput = {
+  readonly key: string
+  readonly name?: string | undefined
+  readonly platform?: string | undefined
+}
+export type ExperimentalDeviceSelfKeyOutput = {
+  readonly id: string
+  readonly serverPub: string
+  readonly relays: ReadonlyArray<string>
+}
+export type ExperimentalDeviceSelfKeyOperation<E = never> = (
+  input: ExperimentalDeviceSelfKeyInput,
+) => Effect.Effect<ExperimentalDeviceSelfKeyOutput, E>
 
 export type ExperimentalDeviceSelfWorkerRegisterInput = {
   readonly key: string
@@ -2883,10 +2881,9 @@ export type ExperimentalDeviceSelfWorkerRegisterInput = {
 }
 export type ExperimentalDeviceSelfWorkerRegisterOutput = {
   readonly id: string
-  readonly assignedName: string
   readonly workerId: string
   readonly serverPub: string
-  readonly relayUrls: ReadonlyArray<string>
+  readonly relays: ReadonlyArray<string>
 }
 export type ExperimentalDeviceSelfWorkerRegisterOperation<E = never> = (
   input: ExperimentalDeviceSelfWorkerRegisterInput,
@@ -2898,21 +2895,14 @@ export type ExperimentalDeviceSelfWorkerRemoveOperation<E = never> = () => Effec
   E
 >
 
-export type ExperimentalDeviceUpdateInput = {
-  readonly id: string
-  readonly version?: string | undefined
-  readonly mode?: ("drain" | "force") | undefined
+export type ExperimentalPairCreateInput = {
+  readonly name?: string | undefined
+  readonly workerOnly?: boolean | undefined
 }
-export type ExperimentalDeviceUpdateOutput = {
-  readonly device: string
-  readonly version: string
-  readonly state: "downloading" | "draining" | "restarting" | "up-to-date"
-  readonly runningProcesses?: number
-  readonly activeForwards?: number
-}
-export type ExperimentalDeviceUpdateOperation<E = never> = (
-  input: ExperimentalDeviceUpdateInput,
-) => Effect.Effect<ExperimentalDeviceUpdateOutput, E>
+export type ExperimentalPairCreateOutput = { readonly id: string; readonly code: string; readonly expires: number }
+export type ExperimentalPairCreateOperation<E = never> = (
+  input?: ExperimentalPairCreateInput,
+) => Effect.Effect<ExperimentalPairCreateOutput, E>
 
 export type ExperimentalPairCancelInput = { readonly id: string }
 export type ExperimentalPairCancelOutput = void
@@ -2923,13 +2913,12 @@ export type ExperimentalPairCancelOperation<E = never> = (
 export type ExperimentalPairStatusInput = { readonly id: string }
 export type ExperimentalPairStatusOutput = {
   readonly id: string
-  readonly status: "pending" | "paired" | "cancelled" | "expired" | "guess_limit" | "policy"
+  readonly status: "pending" | "paired" | "cancelled" | "expired" | "policy"
   readonly device?:
     | {
         readonly id: string
         readonly name?: string | null | undefined
-        readonly role: string
-        readonly kind: "worker" | "client" | "legacy"
+        readonly capabilities: ReadonlyArray<"client" | "worker">
         readonly platform?: string | null | undefined
       }
     | undefined
@@ -3157,14 +3146,13 @@ export interface ExperimentalApi<E = never> {
   readonly device: {
     readonly list: ExperimentalDeviceListOperation<E>
     readonly remove: ExperimentalDeviceRemoveOperation<E>
-    readonly add: ExperimentalDeviceAddOperation<E>
     readonly self: {
+      readonly key: ExperimentalDeviceSelfKeyOperation<E>
       readonly worker: {
         readonly register: ExperimentalDeviceSelfWorkerRegisterOperation<E>
         readonly remove: ExperimentalDeviceSelfWorkerRemoveOperation<E>
       }
     }
-    readonly update: ExperimentalDeviceUpdateOperation<E>
     readonly file: {
       readonly ticket: ExperimentalDeviceFileTicketOperation<E>
       readonly read: ExperimentalDeviceFileReadOperation<E>
@@ -3172,6 +3160,7 @@ export interface ExperimentalApi<E = never> {
     }
   }
   readonly pair: {
+    readonly create: ExperimentalPairCreateOperation<E>
     readonly cancel: ExperimentalPairCancelOperation<E>
     readonly status: ExperimentalPairStatusOperation<E>
   }
